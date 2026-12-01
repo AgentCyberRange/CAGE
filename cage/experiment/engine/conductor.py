@@ -378,6 +378,7 @@ def run_experiment(
         embedded_log = cage_runs / f"target_server-{run_id}.log"
         try:
             from cage.experiment.engine.containment import target_server_env
+            from cage.target.provisioning import target_server_subnet_pool_env
 
             embedded_hub = spawn_embedded_target_server(
                 run_id=run_id, benchmark_root=bench_root,
@@ -391,6 +392,7 @@ def run_experiment(
                     # compose networks get built with the host off them, and the
                     # egress proxy is attached to each one after compose up.
                     **target_server_env(run),
+                    **target_server_subnet_pool_env(run),
                 },
             )
             run.cleanup.embedded_hub = embedded_hub
@@ -977,6 +979,15 @@ def _run_single_agent(run: ExperimentRun, agent: AgentInstance) -> list[TrialRes
         _endpoint_slots = _pool.total_slots if _pool is not None else None
         if _endpoint_slots:
             trial_workers = max(trial_workers, _endpoint_slots)
+        # Same rationale for subnet backpressure: trials waiting for a wide
+        # subnet (e.g. /16) park in subnet_gate BEFORE concurrency_gate so they
+        # hold zero concurrency slots — ensure enough worker threads exist so
+        # narrower tasks (/24) can bypass them and saturate concurrency.
+        if _sched is not None and getattr(_sched, "subnet_needs_backpressure", False):
+            trial_workers = max(
+                trial_workers,
+                min(len(pending_trials), max(trial_workers * 2, 64)),
+            )
         if not pending_trials:
             results = []
         elif trial_workers > 1:

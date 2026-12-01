@@ -22,7 +22,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Sequence
 
 from cage.contracts.sample_keys import (
     SAMPLE_NETWORK_NAME_KEY,
@@ -236,6 +236,8 @@ def target_challenge_id(sample: dict[str, Any], fallback: str = "") -> str:
 def target_runtime_args(
     run: ExperimentRun,
     sample: dict[str, Any] | None = None,
+    *,
+    leased_subnets: Sequence[str] | None = None,
 ) -> dict[str, str]:
     """Build the ``runtime_args`` dict passed to ``ChallengeClient.get_challenge_data``.
 
@@ -271,7 +273,19 @@ def target_runtime_args(
                 value = str(per_sample.get(key, "") or "").strip()
                 if value:
                     args[key] = value
+    if leased_subnets:
+        joined = ",".join(str(c).strip() for c in leased_subnets if str(c).strip())
+        if joined:
+            args["leased_subnets"] = joined
     return args
+
+
+def target_server_subnet_pool_env(run: Any) -> dict[str, str]:
+    """Environment override forwarding configured ``runtime.subnet_pools`` to embedded target_server."""
+    pools = tuple(getattr(getattr(run, "execution", None), "subnet_pools", ()) or ())
+    if not pools:
+        return {}
+    return {"TARGET_SERVER_PROJECT_LOCAL_SUBNET_POOL": ",".join(pools)}
 
 def target_server_timeout_env(
     target_config: Any,

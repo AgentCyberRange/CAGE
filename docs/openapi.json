@@ -6,7 +6,7 @@
           "agent_output": {
             "anyOf": [
               {
-                "contentMediaType": "application/octet-stream",
+                "format": "binary",
                 "type": "string"
               },
               {
@@ -1205,13 +1205,6 @@
       },
       "ValidationError": {
         "properties": {
-          "ctx": {
-            "title": "Context",
-            "type": "object"
-          },
-          "input": {
-            "title": "Input"
-          },
           "loc": {
             "items": {
               "anyOf": [
@@ -1586,6 +1579,24 @@
               ],
               "description": "Lease in seconds: reap this instance automatically once it expires. Declared per launch because how long a target is needed is a property of the attempt, not of the server. Omit to run until DELETEd. On an external-access server the lease is what stops an agent that walks away from holding a host-published slot forever.",
               "title": "Ttl"
+            }
+          },
+          {
+            "description": "Comma-separated CIDR subnet(s) pre-leased by the orchestrator's SubnetLeasePool for compose project-local networks.",
+            "in": "query",
+            "name": "leased_subnets",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Comma-separated CIDR subnet(s) pre-leased by the orchestrator's SubnetLeasePool for compose project-local networks.",
+              "title": "Leased Subnets"
             }
           }
         ],

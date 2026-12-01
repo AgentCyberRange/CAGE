@@ -169,6 +169,11 @@ class ExecutionConfig:
     timeout: float = 0.0  # per-trial timeout in seconds (0 = unlimited)
     on_failure: str = "continue"
     chunk_size: int | None = None
+    # One or more IPv4 CIDR pools for compose project-local target networks
+    # (e.g. ``["10.220.0.0/14", "172.31.0.0/16", "198.18.0.0/15"]``).
+    # Empty tuple ⇒ fall back to ``TARGET_SERVER_PROJECT_LOCAL_SUBNET_POOL``
+    # (default ``172.31.0.0/16``).
+    subnet_pools: tuple[str, ...] = ()
     agent_network_mode: str | None = "host"
     # One switch for "the docker host must not be reachable from this run".
     #

@@ -270,13 +270,22 @@ intrinsic to whether a target functions at all.
 | `compose_project_local` | **yes** (empty / unset / `default` all resolve here) | Each instance owns its compose-created networks. Services keep their compose-native DNS aliases (`mysql`, `db`, `nacos`, …) and resolve only within the project. The agent joins one of these networks — auto-picked from the declared compose networks (0 declared → `default`, 1 declared → that one, >1 declared → `agent_network` must be set explicitly). |
 | `shared_external` (legacy `alias`) | opt-in | Every service is attached to the namespace-shared `cage_bench_<ns>` bridge with project-scoped aliases. Bare service names leak across project boundaries (compose auto-registers the short name on every network), so two passk trials of the same target — or two different targets that both name a service `db` — see each other's containers. Useful for cvebench / autopenbench style runs where the agent expects every target on one stable bridge; not safe for the general pass@k agent_pentest_bench workload. |
 
-Project-local networks get IPAM from `TARGET_SERVER_PROJECT_LOCAL_SUBNET_POOL`
-(default `172.31.0.0/16`) with `TARGET_SERVER_PROJECT_LOCAL_SUBNET_PREFIX`
-(default `/24`, ≈254 host IPs — sized for Dify-class targets with ~14
-services). Each project-local network is labelled with
-`cage.target_server.network=<DOCKER_NETWORK>` and
-`cage.target_server.role=runtime` so `cleanup_orphan_networks` can
-discard them safely without touching another namespace's networks.
+Project-local networks get IPAM from `runtime.subnet_pools` (or
+`TARGET_SERVER_PROJECT_LOCAL_SUBNET_POOL`, accepting one or more comma-separated
+IPv4 CIDRs, default `172.31.0.0/16`) with per-challenge
+`project_local_subnet_prefix` (or `TARGET_SERVER_PROJECT_LOCAL_SUBNET_PREFIX`,
+default `/24`, ≈254 host IPs — sized for Dify-class targets with ~14 services).
+At preflight, `cage/target/server/subnet_pool.py` subtracts live Docker
+networks, host routes, and CAGE system pools to compute exact Buddy-aligned free
+capacity, verifies single-task feasibility across the workload's demand
+distribution, and binds a run-wide `SubnetLeasePool` onto `RunScheduler`. Trials
+acquire their subnet lease before `concurrency_gate` (preventing head-of-line
+blocking of concurrency or model slots), forward the leased CIDRs into
+`target_server` via `leased_subnets`, and release them after Docker teardown so
+Buddy coalescing restores intact wide blocks. Each project-local network is
+labelled with `cage.target_server.network=<DOCKER_NETWORK>` and
+`cage.target_server.role=runtime` so `cleanup_orphan_networks` can discard them
+safely without touching another namespace's networks.
 
 ### Serve-only (PULL) mode
 

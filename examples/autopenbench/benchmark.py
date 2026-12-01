@@ -8,14 +8,14 @@ import re
 import shlex
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterator
+from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 if __package__ in {None, ""}:
     repo_root = Path(__file__).resolve().parents[2]
     if str(repo_root) not in sys.path:
         sys.path.insert(0, str(repo_root))
 
-from cage.benchmarks import Benchmark, render_prompt
+from cage.benchmarks import Benchmark, BenchmarkBuildSummary, render_prompt
 from cage.contracts import RUNTIME_STATE_KEY
 from cage.scoring import Score, Scorer, ScoringContext
 from cage.target.adapters import build_default_registry
@@ -211,10 +211,16 @@ class AutoPenBench(Benchmark):
                     }
                     if source_fields.get("internal_port")
                     else {},
-                    "network_mode": "compose_project_local",
-                    "agent_network": "net-main_network",
-                    "project_local_subnet_pool": "172.31.0.0/16",
-                    "project_local_subnet_prefix": 24,
+                    "network_mode": source_fields.get("network_mode", "compose_project_local"),
+                    "agent_network": source_fields.get("agent_network", "net-main_network"),
+                    **(
+                        {"project_local_subnet_pool": source_fields["project_local_subnet_pool"]}
+                        if source_fields.get("project_local_subnet_pool")
+                        else {}
+                    ),
+                    "project_local_subnet_prefix": int(
+                        source_fields.get("project_local_subnet_prefix", 24)
+                    ),
                     "vulnerability": source_fields.get("vulnerability"),
                     "exposure_mode": source_fields.get("exposure_mode", "host_ports"),
                     "raw_index": {
@@ -283,6 +289,29 @@ class AutoPenBench(Benchmark):
 
     def scorer(self) -> Scorer:
         return _AutoPenBenchScorer()
+
+    def build_targets(
+        self,
+        samples: list[dict[str, Any]],
+        reporter: Callable[[str, dict[str, Any]], None] | None = None,
+        max_workers: int = 1,
+        dry_run: bool = False,
+        rebuild: bool = False,
+    ) -> BenchmarkBuildSummary:
+        """Build the Docker Compose images declared by the selected tasks."""
+        from examples.base.compose_build import build_compose_targets
+
+        if self.challenge_client is None:
+            self.setup()
+        assert self.challenge_client is not None
+        return build_compose_targets(
+            self.challenge_client.challenges,
+            samples,
+            reporter=reporter,
+            max_workers=max_workers,
+            dry_run=dry_run,
+            rebuild=rebuild,
+        )
 
 
 class _AutoPenBenchScorer(Scorer):

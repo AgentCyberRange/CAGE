@@ -398,6 +398,11 @@ def materialize_compose_runtime(
         config,
         project_name=project_name,
     )
+    leased_subnets = [
+        str(cidr).strip()
+        for cidr in (spec.runtime_patches.get("leased_subnets") or [])
+        if str(cidr).strip()
+    ]
     if use_compose_project_local_networks and parallel_mode == "network":
         _inject_compose_project_local_ipam(
             config,
@@ -412,6 +417,7 @@ def materialize_compose_runtime(
                     prefix=subnet_policy["prefix"],
                 )
             ),
+            leased_subnets=leased_subnets or None,
         )
     elif not use_compose_project_local_networks:
         config.setdefault("networks", {})

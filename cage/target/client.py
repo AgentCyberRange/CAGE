@@ -410,6 +410,14 @@ class RemoteBackend(BackendStrategy):
         exposure_mode = str((runtime_args or {}).get("exposure_mode", "") or "").strip().lower()
         if exposure_mode:
             params["exposure_mode"] = exposure_mode
+        raw_leased = (runtime_args or {}).get("leased_subnets")
+        if raw_leased:
+            if isinstance(raw_leased, str):
+                leased_str = raw_leased.strip()
+            else:
+                leased_str = ",".join(str(x).strip() for x in raw_leased if str(x).strip())
+            if leased_str:
+                params["leased_subnets"] = leased_str
         if self.config.cage_run_id:
             params["cage_run_id"] = self.config.cage_run_id
         if not params:

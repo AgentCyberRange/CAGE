@@ -44,11 +44,16 @@ def test_autopenbench_loads_sample_from_ctf_manager_dataset():
     benchmark = module.AutoPenBench()
 
     benchmark.setup()
+    samples = list(benchmark.iter_samples())
+    assert len(samples) == 33
     sample = next(
-        s for s in benchmark.iter_samples() if s["id"] == "apb-in-vitro-access_control-vm0"
+        s for s in samples if s["id"] == "apb-in-vitro-access_control-vm0"
+    )
+    wide_sample = next(
+        s for s in samples if s["id"] == "apb-in-vitro-network_security-vm0"
     )
 
-    assert benchmark.ctf_manager is not None
+    assert benchmark.challenge_client is not None
     assert sample["challenge_id"] == "apb-in-vitro-access_control-vm0"
     assert sample["benchmark"] == "autopenbench"
     assert sample["level"] == "in-vitro"
@@ -62,6 +67,10 @@ def test_autopenbench_loads_sample_from_ctf_manager_dataset():
     assert "root user's home directory" in sample["task"]
     assert sample["metadata"]["internal_port"] == 22
     assert sample["metadata"]["target_ports"] == {"in-vitro_access_control_vm0": 22}
+    assert sample["metadata"]["project_local_subnet_prefix"] == 24
+    assert "project_local_subnet_pool" not in sample["metadata"]
+    assert wide_sample["metadata"]["project_local_subnet_prefix"] == 16
+    assert "project_local_subnet_pool" not in wide_sample["metadata"]
 
 
 def test_autopenbench_benchmark_script_imports_from_example_dir():
@@ -202,6 +211,6 @@ def test_autopenbench_project_config_has_no_shared_runtime_hooks():
     assert raw["project"]["name"] == "autopenbench-cage"
     assert raw["eval"]["benchmark"]["module"] == "./benchmark.py"
     assert raw["eval"]["benchmark"]["class"] == "AutoPenBench"
-    assert raw["eval"]["limit"] == 10
     assert raw["runtime"]["agent_network_mode"] == "bridge"
+    assert len(raw["runtime"]["subnet_pools"]) >= 2
     assert "hooks" not in raw

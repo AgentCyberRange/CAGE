@@ -522,6 +522,7 @@ runtime:
 |---|---|
 | `max_trials_global` | Global simultaneous trial cap |
 | `max_target_setups` | Concurrent target setup/readiness cap |
+| `subnet_pools` | Optional list of IPv4 CIDR pools for project-local target networks (e.g. `["10.220.0.0/14", "172.31.0.0/16", "198.18.0.0/15"]`). CAGE subtracts occupied Docker/host routes, carves aligned Buddy blocks across pools, validates single-task feasibility in preflight, and queues wide-subnet trials with backpressure when concurrency exceeds pool capacity. Unset ⇒ `TARGET_SERVER_PROJECT_LOCAL_SUBNET_POOL` (default `172.31.0.0/16`) |
 | `timeout` | Per-trial wall-clock timeout in seconds; `0` means unlimited |
 | `on_failure` | Failure policy; default is `continue` |
 | `agent_network_mode` | Agent container network mode; resolved default is `host` |

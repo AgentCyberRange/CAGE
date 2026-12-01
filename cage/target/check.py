@@ -389,6 +389,21 @@ def check_targets(
         extra_env["TARGET_SERVER_COMPOSE_UP_TIMEOUT_S"] = str(compose_up_timeout)
     if startup_timeout is not None:
         extra_env["TARGET_SERVER_STARTUP_TIMEOUT_S"] = str(startup_timeout)
+    # Forward runtime.subnet_pools from the project YAML so multi-pool benchmarks
+    # (e.g. mixing /16 and /24 targets) work identically under targets-check.
+    if not os.getenv("TARGET_SERVER_PROJECT_LOCAL_SUBNET_POOL", "").strip():
+        try:
+            import yaml
+            from cage.target.server.subnet_pool import parse_subnet_pools
+
+            raw_proj = yaml.safe_load(Path(project_path).read_text(encoding="utf-8")) or {}
+            raw_pools = ((raw_proj.get("runtime") or {}).get("subnet_pools"))
+            if raw_pools:
+                parsed_pools = parse_subnet_pools(raw_pools, default=())
+                if parsed_pools:
+                    extra_env["TARGET_SERVER_PROJECT_LOCAL_SUBNET_POOL"] = ",".join(parsed_pools)
+        except Exception:
+            pass
     embedded = spawn_embedded_target_server(
         run_id=tcheck_run_id,
         benchmark_root=bench_root,

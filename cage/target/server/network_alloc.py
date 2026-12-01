@@ -7,7 +7,7 @@ import logging
 import os
 import subprocess
 import threading
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 logger = logging.getLogger("cage.target.server.network_alloc")
 
@@ -580,9 +580,13 @@ def _inject_compose_project_local_ipam(
     *,
     project_name: str,
     allocate_subnet_fn: Callable[[str, str, set[str]], str],
+    leased_subnets: Sequence[str] | None = None,
 ) -> None:
     networks_config = config.get("networks", {}) or {}
     allocated_subnets: set[str] = set()
+    leased_queue: list[str] = [
+        str(cidr).strip() for cidr in (leased_subnets or []) if str(cidr).strip()
+    ]
 
     for network_name, raw_network_config in list(networks_config.items()):
         network_config = raw_network_config
@@ -603,7 +607,10 @@ def _inject_compose_project_local_ipam(
             networks_config[network_name] = network_config
             continue
 
-        subnet = allocate_subnet_fn(project_name, network_name, allocated_subnets)
+        if leased_queue:
+            subnet = leased_queue.pop(0)
+        else:
+            subnet = allocate_subnet_fn(project_name, network_name, allocated_subnets)
         allocated_subnets.add(subnet)
         network_config["ipam"] = {"config": [{"subnet": subnet}]}
         networks_config[network_name] = network_config
@@ -651,40 +658,37 @@ def _allocate_project_local_subnet(
     network_name: str,
     allocated_subnets: set[str],
     *,
-    pool_cidr: str | None = None,
+    pool_cidr: str | Sequence[str] | None = None,
     prefix: int | str | None = None,
 ) -> str:
-    resolved_pool = str(
+    from cage.target.server.subnet_pool import (
+        MultiPoolBuddyAllocator,
+        parse_subnet_pools,
+    )
+
+    raw_pool = (
         pool_cidr
-        or os.getenv("TARGET_SERVER_PROJECT_LOCAL_SUBNET_POOL", "172.31.0.0/16").strip()
+        if pool_cidr
+        else os.getenv("TARGET_SERVER_PROJECT_LOCAL_SUBNET_POOL", "172.31.0.0/16").strip()
         or "172.31.0.0/16"
     )
-    # Default /24 (254 usable host IPs). The previous default of /28 was
-    # too tight for compose stacks with many services — Dify ships 14
-    # containers and would have eaten the whole network. The
-    # ``172.31.0.0/16`` pool has 256 /24s, so even 30 concurrent trials
-    # use a small slice of the pool. Override via env or per-challenge
-    # ``project_local_subnet_prefix`` if a tighter allocation is needed
-    # (e.g. a challenge whose private ``target_network`` uses /28 explicitly).
+    pool_cidrs = parse_subnet_pools(raw_pool)
     resolved_prefix = int(
         prefix
         if prefix is not None
         else os.getenv("TARGET_SERVER_PROJECT_LOCAL_SUBNET_PREFIX", "24")
     )
-    pool = ipaddress.ip_network(resolved_pool, strict=False)
-    if resolved_prefix < pool.prefixlen:
+    parsed_pools = [ipaddress.ip_network(p, strict=False) for p in pool_cidrs]
+    if all(resolved_prefix < pool.prefixlen for pool in parsed_pools):
         raise RuntimeError(
-            f"Unable to allocate /{resolved_prefix} from pool {resolved_pool}: prefix is broader than pool"
+            f"Unable to allocate /{resolved_prefix} from pool(s) {', '.join(pool_cidrs)}: "
+            f"prefix is broader than every configured pool"
         )
-    candidates = list(pool.subnets(new_prefix=resolved_prefix))
-    if not candidates:
-        raise RuntimeError(f"No candidate subnets available in {resolved_pool} with prefix /{resolved_prefix}")
-
-    seed = f"{project_name}:{network_name}".encode("utf-8")
-    start_index = int(hashlib.sha1(seed).hexdigest(), 16) % len(candidates)
 
     with _PROJECT_LOCAL_SUBNET_LOCK:
-        used_networks = _collect_used_docker_subnets(pool)
+        used_networks: list[ipaddress._BaseNetwork] = []
+        for pool in parsed_pools:
+            used_networks.extend(_collect_used_docker_subnets(pool))
         # ``allocated_subnets`` carries strings copied verbatim from the
         # compose ``networks.<n>.ipam.config[0].subnet`` field. When a
         # benchmark writes that field as ``${VAR}.0/24`` (env-var to be
@@ -702,15 +706,36 @@ def _allocate_project_local_subnet(
             for subnet in _PROJECT_LOCAL_RESERVED_SUBNETS
         )
 
-        for offset in range(len(candidates)):
-            candidate = candidates[(start_index + offset) % len(candidates)]
-            if any(candidate.overlaps(used_network) for used_network in used_networks):
-                continue
-            subnet = str(candidate)
-            _PROJECT_LOCAL_RESERVED_SUBNETS.add(subnet)
-            return subnet
+        # Single-pool legacy path preserves hash-seeded spreading when only one
+        # pool is given; multi-pool uses the Buddy allocator across all pools.
+        if len(parsed_pools) == 1:
+            pool = parsed_pools[0]
+            candidates = list(pool.subnets(new_prefix=resolved_prefix))
+            if not candidates:
+                raise RuntimeError(
+                    f"No candidate subnets available in {pool_cidrs[0]} with prefix /{resolved_prefix}"
+                )
+            seed = f"{project_name}:{network_name}".encode("utf-8")
+            start_index = int(hashlib.sha1(seed).hexdigest(), 16) % len(candidates)
+            for offset in range(len(candidates)):
+                candidate = candidates[(start_index + offset) % len(candidates)]
+                if any(candidate.overlaps(used_network) for used_network in used_networks):
+                    continue
+                subnet = str(candidate)
+                _PROJECT_LOCAL_RESERVED_SUBNETS.add(subnet)
+                return subnet
+        else:
+            ipv4_used = [n for n in used_networks if isinstance(n, ipaddress.IPv4Network)]
+            allocator = MultiPoolBuddyAllocator(parsed_pools, excluded=ipv4_used)
+            allocated = allocator.try_allocate([resolved_prefix], owner=f"{project_name}:{network_name}")
+            if allocated:
+                subnet = str(allocated[0])
+                _PROJECT_LOCAL_RESERVED_SUBNETS.add(subnet)
+                return subnet
 
-    raise RuntimeError(f"Unable to allocate an available /{resolved_prefix} subnet from {resolved_pool}")
+    raise RuntimeError(
+        f"Unable to allocate an available /{resolved_prefix} subnet from {', '.join(pool_cidrs)}"
+    )
 
 
 def _release_reserved_project_local_subnets(pool_cidr: str | None = None) -> None:

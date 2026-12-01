@@ -199,6 +199,8 @@ class RunScheduler:
         tuning_watcher: Any | None = None,
         agent_labels: dict[int, str] | None = None,
         models_file: str = "",
+        subnet_pool: Any | None = None,
+        sample_subnet_demands: dict[str, Any] | None = None,
     ) -> None:
         self._models_file = str(models_file or "")
         self._stop = threading.Event()
@@ -207,6 +209,10 @@ class RunScheduler:
         self._tuning_watcher = tuning_watcher
         self._agent_labels: dict[int, str] = dict(agent_labels or {})
         self._tuning_lock = threading.Lock()
+        self._subnet_pool = subnet_pool
+        self._sample_subnet_demands: dict[str, Any] = dict(sample_subnet_demands or {})
+        self._subnet_needs_backpressure = False
+        self._slot_cv = threading.Condition()
         self._trial_cap_value = int(trial_cap or 0)
         self._agent_caps = dict(agent_caps or {})
         self._trial_sem = (
@@ -276,6 +282,150 @@ class RunScheduler:
     def endpoint_pool(self, agent: Any) -> EndpointPool | None:
         """The endpoint pool gating ``agent``, if it has more than one source."""
         return self._endpoint_pools.get(id(agent)) if agent is not None else None
+
+    @property
+    def subnet_pool(self) -> Any | None:
+        """The run-wide :class:`SubnetLeasePool`, if target subnet planning is active."""
+        return self._subnet_pool
+
+    @property
+    def subnet_needs_backpressure(self) -> bool:
+        return bool(self._subnet_needs_backpressure)
+
+    def bind_subnet_pool(
+        self,
+        pool: Any | None,
+        sample_demands: dict[str, Any] | None = None,
+        *,
+        needs_backpressure: bool = False,
+    ) -> None:
+        """Attach the preflight-built :class:`SubnetLeasePool` and per-sample demands."""
+        self._subnet_pool = pool
+        self._sample_subnet_demands = dict(sample_demands or {})
+        self._subnet_needs_backpressure = bool(needs_backpressure)
+
+    @contextlib.contextmanager
+    def subnet_gate(self, sample_key: str, *, owner: str = ""):
+        """Acquire a project-local subnet lease before taking concurrency slots.
+
+        Acquiring the subnet lease *before* ``concurrency_gate`` prevents a
+        trial waiting for a wide subnet (e.g. ``/16``) from holding an agent /
+        global concurrency slot or an LLM endpoint slot idle while narrower
+        tasks (e.g. ``/24``) could run. Yields the :class:`SubnetLease` (or
+        ``None`` when subnet leasing is inactive or the sample needs no
+        project-local subnets).
+        """
+        pool = self._subnet_pool
+        if pool is None or not sample_key:
+            yield None
+            return
+        demand = self._sample_subnet_demands.get(sample_key)
+        if demand is None or getattr(demand, "is_empty", True):
+            yield None
+            return
+        lease = pool.acquire(demand, self._stop, owner=owner)
+        if lease is None:
+            raise RuntimeError("subnet gate cancelled")
+        try:
+            yield lease
+        finally:
+            pool.release(lease)
+
+    @contextlib.contextmanager
+    def coordinated_trial_gate(
+        self,
+        agent: Any,
+        *,
+        subnet_key: str = "",
+        owner: str = "",
+    ):
+        """Acquire concurrency + endpoint + subnet lease without idle holding or HOL blocking.
+
+        When a run has an active :class:`SubnetLeasePool` and this sample needs
+        project-local subnets, we acquire ``agent_sem`` + ``trial_sem`` and
+        ``subnet_pool.try_acquire(...)`` together:
+          - If concurrency slots are full → wait with **zero** held subnets.
+          - If subnet pool cannot satisfy this wide demand right now → release
+            concurrency slots immediately (waking narrower tasks) and wait on
+            the subnet pool condition until a lease frees / coalesces.
+          - On exit (after target Docker teardown), release endpoint +
+            concurrency slots and return the subnet lease to Buddy coalescing.
+        """
+        pool = self._subnet_pool
+        demand = self._sample_subnet_demands.get(subnet_key) if (pool is not None and subnet_key) else None
+        if pool is None or demand is None or getattr(demand, "is_empty", True):
+            with self.concurrency_gate(agent) as endpoint:
+                yield endpoint, None
+            return
+
+        agent_sem = self._agent_sems.get(id(agent)) if agent is not None else None
+        trial_sem = self._trial_sem
+        ep_pool = self.endpoint_pool(agent)
+
+        def _release_sems(got_a: bool, got_t: bool) -> None:
+            if got_t and trial_sem is not None:
+                try:
+                    trial_sem.release()
+                except ValueError:
+                    pass
+            if got_a and agent_sem is not None:
+                try:
+                    agent_sem.release()
+                except ValueError:
+                    pass
+            with self._slot_cv:
+                self._slot_cv.notify_all()
+
+        got_agent = False
+        got_trial = False
+        lease = None
+        endpoint_index: int | None = None
+
+        while True:
+            if self._stop.is_set():
+                if hasattr(pool, "cancel_pending"):
+                    pool.cancel_pending(demand)
+                raise RuntimeError("trial gate cancelled")
+
+            got_agent = agent_sem.acquire(blocking=False) if agent_sem is not None else True
+            if not got_agent:
+                with self._slot_cv:
+                    self._slot_cv.wait(timeout=0.2)
+                continue
+
+            got_trial = trial_sem.acquire(blocking=False) if trial_sem is not None else True
+            if not got_trial:
+                _release_sems(got_agent, False)
+                with self._slot_cv:
+                    self._slot_cv.wait(timeout=0.2)
+                continue
+
+            lease = pool.try_acquire(demand, owner=owner, trigger_drain=True)
+            if lease is None:
+                # Immediately hand concurrency slots back so narrower tasks run.
+                _release_sems(got_agent, got_trial)
+                got_agent = False
+                got_trial = False
+                pool.wait_for_change(self._stop, timeout=0.2)
+                continue
+
+            break
+
+        try:
+            if ep_pool is not None:
+                self.apply_pending_tuning()
+                endpoint_index = ep_pool.acquire(self._stop)
+                if endpoint_index is None:
+                    raise RuntimeError("concurrency gate cancelled (endpoint)")
+                yield ep_pool.endpoint(endpoint_index), lease
+            else:
+                yield None, lease
+        finally:
+            if endpoint_index is not None and ep_pool is not None:
+                ep_pool.release(endpoint_index)
+            _release_sems(got_agent, got_trial)
+            if lease is not None:
+                pool.release(lease)
 
     def apply_pending_tuning(self) -> None:
         """Apply a ``cage run --tune`` edit, if one has landed since last check.
@@ -455,6 +605,8 @@ class RunScheduler:
                     agent_sem.release()
                 except ValueError:
                     pass
+            with self._slot_cv:
+                self._slot_cv.notify_all()
 
     @contextlib.contextmanager
     def target_setup_gate(self, chal_id: str, trial_id: str = ""):

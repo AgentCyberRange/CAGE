@@ -6,7 +6,7 @@ AutoPenBench targets without the framework hardcoding the benchmark name.
 
 Only the runtime half of the original adapter lives here. Initial
 upstream-layout discovery (``discover()``) was a one-shot ETL step whose
-output is now versioned in the ``cage-org/AutoPenbench`` dataset repo, so
+output is now versioned in the ``AgentCyberRange/AutoPenbench`` dataset repo, so
 target_server reads that via ``ChallengeJsonAdapter`` and only calls into this
 module to translate a challenge record into a docker-compose launch spec.
 """

@@ -122,6 +122,7 @@ class SchedulerSpec:
     max_trials_global: int
     max_concurrent: int | None = None
     max_target_setups: int = 1
+    subnet_pools: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -327,6 +328,7 @@ def experiment_spec_from_project_mapping(
                     )
                     or 0
                 )),
+                subnet_pools=_subnet_pools_tuple(runtime_raw.get("subnet_pools")),
             ),
             timeouts=TimeoutSpec(
                 trial_timeout_s=float(
@@ -622,3 +624,12 @@ def _terminal_ui(logging_raw: Mapping[str, Any]) -> str:
     if isinstance(value, bool):
         return "plain" if value else "off"
     return str(value or "plain")
+
+
+def _subnet_pools_tuple(raw: Any) -> tuple[str, ...]:
+    """Parse optional ``runtime.subnet_pools`` into validated IPv4 CIDR strings."""
+    if raw is None or raw == "" or raw == []:
+        return ()
+    from cage.target.server.subnet_pool import parse_subnet_pools
+
+    return parse_subnet_pools(raw, default=())

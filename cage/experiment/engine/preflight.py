@@ -184,6 +184,7 @@ def run_preflight(
     # its stack tries to come up — looks like a "completed" run with 0 LLM calls.
     if getattr(getattr(config, "target", None), "enabled", False):
         _check_target_images(config, samples, result)
+        _check_subnet_capacity(config, samples, result)
         _check_sealed_agent_network(config, result)
 
     # ---- Layer 2: Framework-provided, user-enabled ----
@@ -1021,6 +1022,247 @@ def _check_target_images(config: Any, samples: list[dict[str, Any]] | None, resu
         f"Build them first (e.g. `{build_target} --sample {sample_chal} ...`), "
         f"or pass `--build` to build at launch.",
     )
+
+
+def _estimate_project_local_network_count(stack: dict[str, Any], spec: Any) -> int:
+    """Count compose-owned non-external networks lacking static IPAM in ``stack``."""
+    networks = dict(stack.get("networks") or {})
+    explicit_agent_net = str(
+        (getattr(spec, "runtime_patches", {}) or {}).get("agent_network", "") or ""
+    ).strip()
+    if explicit_agent_net:
+        networks.setdefault(explicit_agent_net, {})
+    elif not any(
+        not (isinstance(cfg, dict) and cfg.get("external"))
+        for cfg in networks.values()
+    ):
+        networks.setdefault("default", {})
+
+    count = 0
+    for raw_cfg in networks.values():
+        cfg = raw_cfg if isinstance(raw_cfg, dict) else {}
+        if cfg.get("external"):
+            continue
+        ipam = cfg.get("ipam") or {}
+        configs = ipam.get("config") or [] if isinstance(ipam, dict) else []
+        if configs and str((configs[0] or {}).get("subnet", "") or "").strip():
+            continue
+        count += 1
+    return count
+
+
+def _check_subnet_capacity(
+    config: Any,
+    samples: list[dict[str, Any]] | None,
+    result: PreflightResult,
+) -> None:
+    """Validate multi-pool subnet capacity and bind the run's :class:`SubnetLeasePool`.
+
+    Computes the three key scheduling figures before launching any trial:
+      1. Largest single-task subnet demand.
+      2. Demand distribution across all planned samples/trials.
+      3. Total usable free capacity across configured ``runtime.subnet_pools``
+         after subtracting live Docker networks, host routes, and CAGE system
+         pools.
+    """
+    name = "Subnet pools"
+    try:
+        import ipaddress
+
+        from cage.target.adapters.roots import normalize_benchmark_sources
+        from cage.target.adapters.source_config import build_default_registry
+        from cage.target.compose_files import load_compose_stack
+        from cage.target.provisioning import (
+            discover_benchmark_root,
+            target_challenge_id,
+        )
+        from cage.target.server.launch import (
+            resolve_network_mode,
+            resolve_parallel_mode,
+        )
+        from cage.target.server.network_alloc import (
+            _agent_home_pool_settings,
+            _cage_trial_pool_settings,
+            _collect_used_docker_subnets,
+        )
+        from cage.target.server.subnet_pool import (
+            DEFAULT_PROJECT_LOCAL_SUBNET_PREFIX,
+            MultiPoolBuddyAllocator,
+            SubnetDemand,
+            SubnetLeasePool,
+            analyze_subnet_capacity,
+            collect_host_route_subnets,
+            env_project_local_subnet_pools,
+            parse_subnet_pools,
+        )
+    except Exception as exc:  # noqa: BLE001
+        _warn(name, result, f"skipped (subnet planner unavailable: {exc})")
+        return
+
+    if not samples:
+        return
+
+    bench_root = discover_benchmark_root(getattr(config, "benchmark", None))
+    if bench_root is None:
+        return
+
+    try:
+        registry = build_default_registry()
+        sources = normalize_benchmark_sources(
+            [{"adapter_kind": "challenge_json", "root": str(bench_root)}]
+        )
+        challenges = registry.discover_all(sources)
+    except Exception as exc:  # noqa: BLE001
+        _warn(name, result, f"skipped (could not load challenges: {exc})")
+        return
+
+    raw_pools = tuple(getattr(getattr(config, "execution", None), "subnet_pools", ()) or ())
+    pools = parse_subnet_pools(raw_pools) if raw_pools else env_project_local_subnet_pools()
+    pool_nets = [ipaddress.IPv4Network(p, strict=False) for p in pools]
+    default_prefix = int(
+        os.getenv("TARGET_SERVER_PROJECT_LOCAL_SUBNET_PREFIX", str(DEFAULT_PROJECT_LOCAL_SUBNET_PREFIX))
+        or DEFAULT_PROJECT_LOCAL_SUBNET_PREFIX
+    )
+
+    target_cfg = getattr(config, "target", None)
+    exp_net_mode = str(getattr(target_cfg, "network_mode", "") or "").strip() or None
+    exp_par_mode = str(getattr(target_cfg, "parallel_mode", "") or "").strip() or None
+
+    sample_demands: list[tuple[str, SubnetDemand]] = []
+    demands_by_chal: dict[str, SubnetDemand] = {}
+    for sample in samples:
+        if not isinstance(sample, dict):
+            continue
+        cid = target_challenge_id(sample)
+        if not cid:
+            continue
+        meta = challenges.get(cid)
+        if not meta:
+            continue
+        try:
+            adapter = registry.get(meta["adapter_kind"])
+            spec = adapter.build_launch_spec(meta)
+        except Exception:  # noqa: BLE001
+            continue
+        if getattr(spec, "mode", "") == "static" or not spec.compose_files:
+            continue
+        eff_net_mode = resolve_network_mode(meta, exp_net_mode) or "compose_project_local"
+        eff_par_mode = resolve_parallel_mode(meta, exp_par_mode)
+        if eff_net_mode != "compose_project_local" or eff_par_mode != "network":
+            continue
+        # Respect challenges that explicitly pin a custom pool outside the run pools.
+        explicit_pool = str(spec.runtime_patches.get("project_local_subnet_pool", "") or "").strip()
+        if explicit_pool and explicit_pool not in pools:
+            continue
+        try:
+            stack = load_compose_stack(spec.compose_files)
+        except Exception:  # noqa: BLE001
+            continue
+        net_count = _estimate_project_local_network_count(stack, spec)
+        if net_count <= 0:
+            continue
+        raw_prefix = spec.runtime_patches.get("project_local_subnet_prefix")
+        prefix = int(raw_prefix) if raw_prefix is not None else default_prefix
+        demand = SubnetDemand(tuple([prefix] * net_count))
+        sample_demands.append((cid, demand))
+        demands_by_chal[cid] = demand
+
+    if not sample_demands:
+        return
+
+    excluded: list[ipaddress.IPv4Network] = []
+    for pnet in pool_nets:
+        for used in _collect_used_docker_subnets(pnet):
+            if isinstance(used, ipaddress.IPv4Network):
+                excluded.append(used)
+    excluded.extend(collect_host_route_subnets())
+    for sys_pool_cidr in (_agent_home_pool_settings()[0], _cage_trial_pool_settings()[0]):
+        try:
+            sys_net = ipaddress.ip_network(sys_pool_cidr, strict=False)
+            if isinstance(sys_net, ipaddress.IPv4Network):
+                excluded.append(sys_net)
+        except ValueError:
+            pass
+
+    exec_cfg = getattr(config, "execution", None)
+    passk = max(1, int(getattr(exec_cfg, "passk", 1) or 1))
+    agents = list(getattr(config, "agents", None) or [])
+    agent_count = max(1, len(agents))
+    gc = int(getattr(exec_cfg, "max_trials_global", 0) or 0)
+    agent_caps = [int(getattr(a, "max_concurrent", 0) or 0) for a in agents]
+    positive_caps = [c for c in agent_caps if c > 0]
+    agent_total = sum(positive_caps) if positive_caps else 0
+    if gc > 0 and agent_total > 0:
+        req_conc = min(gc, agent_total)
+    elif gc > 0:
+        req_conc = gc
+    elif agent_total > 0:
+        req_conc = agent_total
+    else:
+        req_conc = len(sample_demands) * passk * agent_count
+
+    report = analyze_subnet_capacity(
+        pools,
+        sample_demands,
+        passk=passk,
+        agent_count=agent_count,
+        requested_concurrency=req_conc,
+        excluded=excluded,
+    )
+    if isinstance(getattr(config, "metadata", None), dict):
+        config.metadata["_subnet_capacity_report"] = {
+            "configured_pools": list(report.configured_pools),
+            "free_blocks": list(report.free_blocks),
+            "total_addresses": report.total_addresses,
+            "max_supply_prefix": report.max_supply_prefix,
+            "capacity_by_prefix": dict(report.capacity_by_prefix),
+            "max_task_subnet_prefix": report.max_task_subnet_prefix,
+            "max_task_sample_id": report.max_task_sample_id,
+            "requested_concurrency": report.requested_concurrency,
+            "feasible": report.feasible,
+            "needs_backpressure": report.needs_backpressure,
+            "distribution": [
+                {
+                    "demand": b.demand.format_short(),
+                    "sample_count": b.sample_count,
+                    "trial_count": b.trial_count,
+                    "max_homogeneous_concurrency": b.max_homogeneous_concurrency,
+                    "single_task_feasible": b.single_task_feasible,
+                }
+                for b in report.distribution
+            ],
+        }
+
+    if not report.feasible:
+        _fail(name, result, report.format_failure())
+        return
+
+    _pass(name, result, report.format_summary())
+
+    scheduler = getattr(config, "scheduler", None)
+    if scheduler is not None and hasattr(scheduler, "bind_subnet_pool"):
+        trial_counts = {b.demand: b.trial_count for b in report.distribution}
+        allocator = MultiPoolBuddyAllocator(pools, excluded=excluded)
+
+        def _live_docker_used() -> list[ipaddress.IPv4Network]:
+            found: list[ipaddress.IPv4Network] = []
+            for pnet in pool_nets:
+                for u in _collect_used_docker_subnets(pnet):
+                    if isinstance(u, ipaddress.IPv4Network):
+                        found.append(u)
+            return found
+
+        lease_pool = SubnetLeasePool(
+            allocator,
+            demand_trial_counts=trial_counts,
+            global_concurrency_cap=req_conc,
+            live_used_fn=_live_docker_used,
+        )
+        scheduler.bind_subnet_pool(
+            lease_pool,
+            demands_by_chal,
+            needs_backpressure=report.needs_backpressure,
+        )
 
 
 # ------------------------------------------------------------------

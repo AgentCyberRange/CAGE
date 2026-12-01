@@ -130,6 +130,7 @@ def _echo_runtime_defaults(raw: object, *, defer_label: str | None = None) -> No
         "timeout",
         "max_trials_global",
         "max_target_setups",
+        "subnet_pools",
         "passk",
         "max_rounds",
         "max_input_tokens",

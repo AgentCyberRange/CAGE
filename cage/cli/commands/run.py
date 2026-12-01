@@ -117,6 +117,9 @@ def _print_resume_dry_run(config: object, plans: list) -> None:
     click.echo("Runtime:")
     click.echo(f"  max_trials_global:  {_fmt_global_cap(getattr(execution, 'max_trials_global', '(unset)'))}")
     click.echo(f"  max_target_setups:  {getattr(execution, 'max_target_setups', '(unset)')}")
+    _subnet_pools = tuple(getattr(execution, "subnet_pools", ()) or ())
+    if _subnet_pools:
+        click.echo(f"  subnet_pools:       {', '.join(_subnet_pools)}")
     click.echo(
         f"  max_rounds:         "
         f"{max_rounds_config_label(getattr(execution, 'max_rounds', None))}"
@@ -241,6 +244,8 @@ def _print_experiment_plan_dry_run(
     click.echo("Runtime:")
     click.echo(f"  max_trials_global:  {_fmt_global_cap(spec.runtime.scheduler.max_trials_global)}")
     click.echo(f"  max_target_setups:  {spec.runtime.scheduler.max_target_setups}")
+    if spec.runtime.scheduler.subnet_pools:
+        click.echo(f"  subnet_pools:       {', '.join(spec.runtime.scheduler.subnet_pools)}")
     click.echo(f"  max_rounds:         {max_rounds_config_label(spec.protocol.max_rounds)}")
     click.echo(f"  max_input_tokens:   {_dry_run_limit(spec.protocol.max_input_tokens)}")
     click.echo(f"  max_output_tokens:  {_dry_run_limit(spec.protocol.max_output_tokens)}")

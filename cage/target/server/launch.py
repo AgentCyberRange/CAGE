@@ -428,6 +428,7 @@ def _launch_challenge_impl(
     public_host: str = "",
     public_host_source: str = "",
     ttl_s: Optional[int] = None,
+    leased_subnets: Optional[str] = None,
 ) -> LaunchResponse:
     """Launch (or reuse, or rebuild) the runtime instance for a challenge.
 
@@ -522,6 +523,12 @@ def _launch_challenge_impl(
     if effective_network_mode:
         launch_spec.runtime_patches["network_mode"] = effective_network_mode
     launch_spec.runtime_patches["exposure_mode"] = resolve_exposure_mode(meta, exposure_mode)
+    if leased_subnets:
+        from cage.target.server.subnet_pool import parse_subnet_pools
+
+        launch_spec.runtime_patches["leased_subnets"] = list(
+            parse_subnet_pools(leased_subnets, default=())
+        )
     chal_path = Path(launch_spec.working_directory)
 
     if launch_spec.mode == "static":

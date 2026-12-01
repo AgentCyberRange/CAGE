@@ -222,6 +222,9 @@ def _spec_from_mapping(data: Mapping[str, object]) -> ExperimentSpec:
                 ),
                 max_concurrent=_optional_int(scheduler_data.get("max_concurrent")),
                 max_target_setups=int(scheduler_data.get("max_target_setups") or 1),
+                subnet_pools=tuple(
+                    str(item) for item in _list(scheduler_data.get("subnet_pools")) if str(item).strip()
+                ),
             ),
             timeouts=TimeoutSpec(
                 trial_timeout_s=float(timeouts_data["trial_timeout_s"]),

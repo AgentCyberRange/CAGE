@@ -531,6 +531,7 @@ def launch_challenge(
     network_only: Annotated[Optional[bool], Query(description="Keep this target on the docker network only (no host port) — reach it via the returned container_addr. Default: on for a normal server, OFF on a --public-host server (which publishes every launch's declared entry). Pass network_only=true to keep one launch off the host even on a --public-host server; network_only=false to host-publish one launch on a normal server.")] = None,
     prompt_level: Annotated[Optional[str], Query(description="Hint tier (l0/l1/l2) bound to THIS instance for GET /prompt. l0 = no hints; l1/l2 progressively reveal vuln location / topology. Default: the server's --prompt-level. Set per-launch so instances on one server can differ without restarting serve.")] = None,
     ttl: Annotated[Optional[int], Query(description="Lease in seconds: reap this instance automatically once it expires. Declared per launch because how long a target is needed is a property of the attempt, not of the server. Omit to run until DELETEd. On an external-access server the lease is what stops an agent that walks away from holding a host-published slot forever.")] = None,
+    leased_subnets: Annotated[Optional[str], Query(description="Comma-separated CIDR subnet(s) pre-leased by the orchestrator's SubnetLeasePool for compose project-local networks.")] = None,
     audience: str = Depends(resolve_audience),
 ):
     # Network-only by default so an agent reaches a target over the isolated
@@ -580,6 +581,7 @@ def launch_challenge(
             public_host=public_host,
             public_host_source=public_host_source,
             ttl_s=ttl,
+            leased_subnets=leased_subnets,
         )
 
     lock = challenge_locks.get_lock(chal_id)
@@ -605,6 +607,7 @@ def launch_challenge(
                     public_host=public_host,
                     public_host_source=public_host_source,
                     ttl_s=ttl,
+                    leased_subnets=leased_subnets,
                 )
 
         result = recovery_coordinator.run_serialized_recovery(
@@ -638,6 +641,7 @@ def launch_challenge(
                     public_host=public_host,
                     public_host_source=public_host_source,
                     ttl_s=ttl,
+                    leased_subnets=leased_subnets,
                 )
         return result
 
@@ -656,6 +660,7 @@ def launch_challenge(
             public_host=public_host,
             public_host_source=public_host_source,
             ttl_s=ttl,
+            leased_subnets=leased_subnets,
         )
 
 

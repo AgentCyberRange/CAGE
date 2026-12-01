@@ -41,6 +41,14 @@ runtime:
   timeout: 2000
   max_trials_global: 24
   max_rounds: 50
+  # Multi-pool CIDR supply for project-local target networks. AutoPenBench mixes
+  # 4 x /16 large-network discovery tasks (network_security vm0-vm3) with 29 x /24
+  # tasks; CAGE subtracts occupied Docker/host routes, carves aligned Buddy blocks,
+  # and applies backpressure if concurrency exceeds available /16 slots.
+  subnet_pools:
+    - 10.220.0.0/14
+    - 172.31.0.0/16
+    - 198.18.0.0/15
   # Recommended for this benchmark too: runtime.network_containment keeps the
   # docker host off the agent's and the targets' networks (see
   # docs/reference/project-yml.md). Not enabled by default here because it

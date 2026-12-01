@@ -24,7 +24,7 @@ import time
 import traceback
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Sequence
 
 from cage.contracts.sample_keys import (
     SAMPLE_MAX_ROUNDS_KEY,
@@ -124,13 +124,18 @@ def _get_challenge_data_with_setup_gate(
     chal_id: str,
     sample: dict[str, Any],
     trial_id: str,
+    leased_subnets: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Launch/wait for a target under the target setup concurrency cap."""
 
     with scheduler.target_setup_gate(chal_id, trial_id):
         return challenge_client.get_challenge_data(
             chal_id,
-            runtime_args=target_runtime_args(run, sample),
+            runtime_args=target_runtime_args(
+                run,
+                sample,
+                leased_subnets=leased_subnets,
+            ),
         )
 
 
@@ -542,17 +547,22 @@ def run_trial_isolated(
             metadata=cancelled_before_start_termination().to_metadata(),
         )
 
-    # Two-level trial concurrency gate. ``concurrency_gate`` blocks the worker
-    # thread until both per-agent and global Semaphores are available. If the
-    # run is interrupted while waiting, it raises RuntimeError below and we
-    # surface that as a cancelled TrialResult.
+    # Coordinated concurrency + subnet lease gate. Acquires per-agent / global
+    # concurrency slots, endpoint slot, and project-local subnet lease together
+    # so waiting wide-subnet trials never hold concurrency slots idle AND
+    # concurrency-queued trials never hold subnet leases idle.
+    chal_id_for_subnet = (
+        target_challenge_id(trial.sample, trial.sample_id)
+        if getattr(getattr(run, "target", None), "enabled", False)
+        else ""
+    )
     try:
-        gate_cm = scheduler.concurrency_gate(agent)
-        # The gate hands back the endpoint this trial holds a slot on (None for
-        # single-endpoint agents). Taking the slot IS the choice of endpoint, so
-        # this value — not a positional round-robin — decides which box the
-        # agent talks to further down.
-        gated_endpoint = gate_cm.__enter__()
+        gate_cm = scheduler.coordinated_trial_gate(
+            agent,
+            subnet_key=chal_id_for_subnet,
+            owner=trial.id,
+        )
+        gated_endpoint, subnet_lease = gate_cm.__enter__()
     except RuntimeError as exc:
         logger.info("Trial %s cancelled at concurrency gate: %s", trial.id, exc)
         return TrialResult(
@@ -661,6 +671,7 @@ def run_trial_isolated(
             storage=storage,
             trial=trial,
             trial_id=trial.id,
+            leased_subnets=list(subnet_lease.cidrs) if subnet_lease is not None else None,
         )
         target_data = attach.target_data
         attached_network = attach.attached_network
@@ -798,9 +809,9 @@ def run_trial_isolated(
                 container=container,
                 status="released",
             )
-        # Release per-model + global trial semaphores last so they cover
-        # the entire container/target lifecycle (LLM calls happen inside
-        # ``execute_trial`` above; bounding the whole window is correct).
+        # Release concurrency + endpoint slots and return the subnet lease
+        # AFTER ``_cleanup_trial_resources`` has torn down the target Docker
+        # networks so Buddy coalescing never hands out a still-live CIDR.
         try:
             gate_cm.__exit__(None, None, None)
         except Exception:
@@ -903,6 +914,7 @@ def _launch_and_attach_target(
     storage: RunStorage,
     trial: Trial,
     trial_id: str,
+    leased_subnets: Sequence[str] | None = None,
 ) -> _TargetAttach:
     """Launch the per-trial target (if any) and attach the agent container to its network."""
     target_data: dict[str, Any] | None = None
@@ -920,6 +932,7 @@ def _launch_and_attach_target(
                     chal_id=chal_id,
                     sample=trial.sample,
                     trial_id=trial_id,
+                    leased_subnets=leased_subnets,
                 )
             except Exception as exc:
                 logger.error("ChallengeClient launch failed for chal_id=%s: %s", chal_id, exc)

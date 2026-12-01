@@ -357,6 +357,7 @@ def _resolve_execution(raw: dict[str, Any], spec: "ExperimentSpec") -> Execution
         timeout=spec.runtime.timeouts.trial_timeout_s,
         on_failure=runtime_raw.get("on_failure", "continue"),
         chunk_size=raw.get("hooks", {}).get("chunk_size"),
+        subnet_pools=spec.runtime.scheduler.subnet_pools,
         agent_network_mode=runtime_raw.get("agent_network_mode", "host"),
         network_containment=bool(runtime_raw.get("network_containment", False)),
         netproxy_mihomo=str(runtime_raw.get("netproxy_mihomo", "") or ""),

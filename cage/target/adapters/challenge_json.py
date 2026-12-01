@@ -281,12 +281,14 @@ class ChallengeJsonAdapter:
             runtime_patches["agent_network"] = explicit_agent_network
         # Project-local subnet policy for compose stacks that own a private
         # network (declared per challenge.json; framework reads it generically).
+        # Prefix length may be declared independently of any pool override so
+        # challenges specify *size* while the user/runtime chooses the pool(s).
         explicit_subnet_pool = str(source_fields.get("project_local_subnet_pool", "") or "").strip()
         if explicit_subnet_pool:
             runtime_patches["project_local_subnet_pool"] = explicit_subnet_pool
-            explicit_subnet_prefix = source_fields.get("project_local_subnet_prefix")
-            if explicit_subnet_prefix is not None:
-                runtime_patches["project_local_subnet_prefix"] = int(explicit_subnet_prefix)
+        explicit_subnet_prefix = source_fields.get("project_local_subnet_prefix")
+        if explicit_subnet_prefix is not None:
+            runtime_patches["project_local_subnet_prefix"] = int(explicit_subnet_prefix)
 
         return LaunchSpec(
             mode="compose",
