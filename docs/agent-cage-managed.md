@@ -391,21 +391,22 @@ print(a.build_launch_command("hello", model=mc, max_rounds=20, stdin_prompt=True
 
 ## 3. Dockerfile — `docker/<name>/pentestenv.Dockerfile`
 
-Base is always `pentestenv:latest` (Ubuntu 22.04 + pentest tools). Layer the CLI
-on top. Two templates to copy:
+Base is `pursu1ng/cage-images:pentest-env-kali-2025.1` (Kali Linux 2025.1 +
+pentest/CTF toolchain, Node.js/npm, `uv`, and `python3-httpx`/`python3-h2`).
+Layer the CLI on top. Two templates to copy:
 
-- **Node-based** (claude_code, codex, qwen_code) — install Node 20+,
-  `pip install httpx h2` to the system python, `npm install -g <package>`. See
+- **Node-based** (claude_code, codex, gemini_cli, qwen_code) — create the `agent`
+  user and run `npm install -g <package>@${<AGENT>_VERSION}`. See
   `docker/qwen_code/pentestenv.Dockerfile`.
-- **Python-based** (hermes, kimi_code) — install `uv`, `pip install httpx h2`,
-  `uv tool install <pkg>`. See `docker/kimi_code/pentestenv.Dockerfile`. **Set
-  `UV_INDEX_URL` to the Tsinghua mirror** or the build hangs for tens of minutes
-  from the team network.
+- **Python-based** (hermes, kimi_code) — install via `uv tool install <pkg>` or
+  the agent's installer into a world- or `agent`-readable prefix. See
+  `docker/kimi_code/pentestenv.Dockerfile` (override `--build-arg PYPI_MIRROR=...`
+  if building behind a regional mirror).
 
 Every Dockerfile **must**:
 
-1. `pip install --no-cache-dir httpx h2` to `/usr/bin/python3` — the in-container
-   proxy needs them.
+1. Keep `/usr/bin/python3` able to `import httpx, h2` (already pre-installed in
+   `pentest-env-kali-2025.1`) — the in-container proxy needs them.
 2. `COPY cage/proxy/sidecar.py /opt/cage-proxy/container_proxy.py` — baked for
    image-cache reuse, but re-copied before every trial, so edits take effect
    without a rebuild.

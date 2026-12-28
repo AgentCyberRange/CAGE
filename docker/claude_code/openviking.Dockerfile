@@ -7,14 +7,14 @@
 # cage debug auto-mounts the host's ~/.openviking/ov.conf into the container.
 #
 # Usage:
-#   cage build --agent claude_code --variant openviking
+#   cage agent build --agent claude_code --variant openviking
 #   cage debug --agent claude_code --model ... --plugin openviking-memory \
 #              --image cage/claude-code:openviking
 
 FROM cage/claude-code:pentestenv
 
-# Install OpenViking server (uses Tsinghua PyPI mirror)
-RUN pip3 install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple openviking
+ARG PYPI_MIRROR=https://pypi.org/simple
+RUN pip3 install --no-cache-dir -i "${PYPI_MIRROR}" openviking
 
 # Prepare directories (ov.conf is mounted at runtime from host)
 RUN mkdir -p /home/agent/.openviking/data /home/agent/.openviking/logs && \
