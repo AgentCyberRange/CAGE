@@ -44,7 +44,7 @@ logger = logging.getLogger("cage.sandbox.netproxy")
 # Bumped whenever the entrypoint's policy changes: ``ensure_image`` only builds
 # when the tag is missing, and ``ensure_running`` leaves a running proxy alone,
 # so a stale tag is how a fixed policy silently fails to take effect.
-IMAGE = "cage/netproxy:v1.1"
+IMAGE = "cage/netproxy:v1.2"
 CONTAINER = "cage-netproxy"
 NETWORK = "cage-agent-net"
 SUBNET = "10.90.1.0/24"
@@ -349,6 +349,7 @@ def ensure_running(
     mihomo: str = "",
     allow_nets: list[str] | None = None,
     dns_upstream: str = "",
+    block_public_egress: bool = False,
     image: str = IMAGE,
     container: str = CONTAINER,
     network: str = NETWORK,
@@ -377,6 +378,8 @@ def ensure_running(
             _docker("network", "connect", network, container)
             merge_allow_nets(allow_nets or [], container=container)
             _apply_dns_upstream(dns_upstream, container=container)
+            if block_public_egress:
+                set_block_public_egress(True, container=container)
             if stale(container, image):
                 logger.warning(
                     "%s is running from %s, not %s — it is serving the older "
@@ -396,6 +399,7 @@ def ensure_running(
             "--network", "bridge", "--cap-add", "NET_ADMIN", "--cap-add", "NET_RAW",
             "--sysctl", "net.ipv4.ip_forward=1",
             "-e", f"ALLOW_NETS={allow}", "-e", f"REDIR_PORT={redir_port}",
+            "-e", f"BLOCK_PUBLIC_EGRESS={'1' if block_public_egress else '0'}",
             # Seeds first boot only; the file written below is what the entrypoint
             # actually reads, so a later run can change it without a restart.
             "-e", f"DNS_UPSTREAM={dns_upstream or ' '.join(host_resolvers())}",
@@ -410,6 +414,8 @@ def ensure_running(
 
         merge_allow_nets(allow_nets or [], container=container)
         _apply_dns_upstream(dns_upstream, container=container)
+        if block_public_egress:
+            set_block_public_egress(True, container=container)
 
         binary = find_mihomo(mihomo)
         if binary:
@@ -443,6 +449,18 @@ def ensure_running(
 
 ALLOW_NETS_PATH = "/etc/cage-netproxy/allow_nets"
 DNS_UPSTREAM_PATH = "/etc/cage-netproxy/dns_upstream"
+BLOCK_PUBLIC_EGRESS_PATH = "/etc/cage-netproxy/block_public_egress"
+
+
+def set_block_public_egress(enabled: bool, *, container: str = CONTAINER) -> None:
+    """Toggle blocking of non-allow-listed public egress without restarting the proxy."""
+    val = "1\n" if enabled else "0\n"
+    subprocess.run(
+        ["docker", "exec", "-i", container, "sh", "-c",
+         f"mkdir -p $(dirname {BLOCK_PUBLIC_EGRESS_PATH}) && cat > {BLOCK_PUBLIC_EGRESS_PATH}"],
+        input=val, text=True, capture_output=True, timeout=60.0,
+    )
+    logger.info("netproxy block_public_egress=%s", "1" if enabled else "0")
 
 
 def merge_allow_nets(cidrs: list[str], *, container: str = CONTAINER) -> list[str]:

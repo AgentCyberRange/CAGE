@@ -713,3 +713,58 @@ def test_challenge_client_concurrent_same_challenge_initialises_once():
     # All callers must see the SAME run_id (they shared the cache).
     run_ids = {r["runtime"]["run_id"] for r in results}
     assert len(run_ids) == 1, run_ids
+
+
+def test_is_non_public_octet_slot_boundaries():
+    """RFC 1918 172.16.0.0/12 stops at 172.31.255.255; 172.32+ is public space."""
+    from cage.target.server.network_alloc import is_non_public_octet_slot
+
+    assert is_non_public_octet_slot(10, 50) is True
+    assert is_non_public_octet_slot(10, 250) is True
+    assert is_non_public_octet_slot(172, 16) is True
+    assert is_non_public_octet_slot(172, 31) is True
+    assert is_non_public_octet_slot(172, 32) is False
+    assert is_non_public_octet_slot(172, 50) is False
+    assert is_non_public_octet_slot(172, 80) is False
+    assert is_non_public_octet_slot(172, 225) is False
+    assert is_non_public_octet_slot(192, 168) is True
+    assert is_non_public_octet_slot(100, 64) is True
+    assert is_non_public_octet_slot(100, 127) is True
+    assert is_non_public_octet_slot(100, 128) is False
+    assert is_non_public_octet_slot(198, 18) is True
+    assert is_non_public_octet_slot(198, 19) is True
+    assert is_non_public_octet_slot(198, 20) is False
+
+
+def test_allocate_octet_slot_warns_on_public_ipv4_pool(caplog, monkeypatch):
+    from cage.target.server import network_alloc
+
+    monkeypatch.setattr(network_alloc, "_collect_used_octet_slots", lambda *_a, **_kw: set())
+    try:
+        with caplog.at_level("WARNING", logger=network_alloc.logger.name):
+            slot = network_alloc.allocate_octet_slot(
+                "test-public-pool", first_octet=172, slot_range=(50, 80),
+            )
+        assert slot == 50
+        assert any("publicly routable IPv4 space" in rec.message for rec in caplog.records)
+    finally:
+        network_alloc.release_octet_slot("test-public-pool")
+
+
+def test_model_endpoint_cidrs_include_public_flag():
+    from types import SimpleNamespace
+
+    from cage.experiment.engine.containment import model_endpoint_cidrs
+
+    cfg = SimpleNamespace(
+        agents=[
+            SimpleNamespace(
+                model_sources=[
+                    SimpleNamespace(base_url="http://172.17.0.1:18900/v1"),
+                    SimpleNamespace(base_url="https://1.1.1.1/v1"),
+                ]
+            )
+        ]
+    )
+    assert model_endpoint_cidrs(cfg, include_public=False) == ["172.17.0.1/32"]
+    assert model_endpoint_cidrs(cfg, include_public=True) == ["1.1.1.1/32", "172.17.0.1/32"]

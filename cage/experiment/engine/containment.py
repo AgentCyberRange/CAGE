@@ -30,14 +30,15 @@ logger = logging.getLogger("cage.experiment.containment")
 TARGET_SERVER_ENV = "TARGET_SERVER_HOST_OFF_NETWORKS"
 
 
-def model_endpoint_cidrs(config: Any) -> list[str]:
-    """Private addresses the trial must still reach: the model endpoints.
+def model_endpoint_cidrs(config: Any, *, include_public: bool = False) -> list[str]:
+    """Addresses the trial must still reach: the model endpoints.
 
     The proxy denies private space wholesale — that is how "the host" is denied
     without enumerating the host's addresses — so endpoints on the internal
-    network have to be carved out by address. Reading them off the resolved
-    agents is more accurate than re-parsing the registry: it sees exactly the
-    models this run will use.
+    network have to be carved out by address. When ``include_public=True``
+    (paired with ``netproxy_block_public_egress``), resolved public model
+    endpoint IPs are also carved out so LLM calls keep working while arbitrary
+    public internet egress is dropped.
     """
     hosts: set[str] = set()
     for agent in getattr(config, "agents", []) or []:
@@ -60,7 +61,7 @@ def model_endpoint_cidrs(config: Any) -> list[str]:
                 "the internal network the trial will not reach it", hostname,
             )
             continue
-        if ipaddress.ip_address(address).is_private:
+        if include_public or ipaddress.ip_address(address).is_private:
             cidrs.add(f"{address}/32")
     return sorted(cidrs)
 
@@ -84,12 +85,14 @@ def apply_network_containment(config: Any) -> dict[str, Any] | None:
     from cage.target.provisioning import SEALED_TRIAL_BRIDGE
 
     upstream = str(getattr(config.proxy, "upstream_http_proxy", "") or "")
-    allow_nets = model_endpoint_cidrs(config)
+    block_public = bool(getattr(config.execution, "netproxy_block_public_egress", False))
+    allow_nets = model_endpoint_cidrs(config, include_public=block_public)
     netproxy.ensure_running(
         upstream=upstream,
         mihomo=str(getattr(config.execution, "netproxy_mihomo", "") or ""),
         allow_nets=allow_nets,
         dns_upstream=str(getattr(config.execution, "netproxy_dns_upstream", "") or ""),
+        block_public_egress=block_public,
     )
 
     config.execution.agent_network_mode = netproxy.NETWORK
@@ -113,6 +116,7 @@ def apply_network_containment(config: Any) -> dict[str, Any] | None:
         "proxy": netproxy.CONTAINER,
         "upstream": upstream,
         "allow_nets": allow_nets,
+        "block_public_egress": block_public,
         "target_enabled": bool(getattr(getattr(config, "target", None), "enabled", False)),
         # A proxy left running from an earlier version serves that version's
         # policy. Reported rather than fixed: it is shared with runs in flight.

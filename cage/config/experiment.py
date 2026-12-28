@@ -362,6 +362,7 @@ def _resolve_execution(raw: dict[str, Any], spec: "ExperimentSpec") -> Execution
         network_containment=bool(runtime_raw.get("network_containment", False)),
         netproxy_mihomo=str(runtime_raw.get("netproxy_mihomo", "") or ""),
         netproxy_dns_upstream=str(runtime_raw.get("netproxy_dns_upstream", "") or ""),
+        netproxy_block_public_egress=bool(runtime_raw.get("netproxy_block_public_egress", False)),
         agent_memory_limit=str(
             runtime_raw.get("agent_memory_limit", ExecutionConfig.agent_memory_limit)
             or ""

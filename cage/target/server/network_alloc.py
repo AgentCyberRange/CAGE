@@ -821,6 +821,23 @@ def _collect_used_octet_slots(first_octet: int, slot_range: tuple[int, int]) -> 
     return used
 
 
+_NON_PUBLIC_V4_POOL_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),       # RFC 1918
+    ipaddress.ip_network("172.16.0.0/12"),    # RFC 1918 (172.16.0.0 - 172.31.255.255)
+    ipaddress.ip_network("192.168.0.0/16"),   # RFC 1918
+    ipaddress.ip_network("100.64.0.0/10"),    # RFC 6598 CGNAT
+    ipaddress.ip_network("198.18.0.0/15"),    # RFC 2544 benchmarking
+)
+
+
+def is_non_public_octet_slot(first_octet: int, slot: int) -> bool:
+    """Return True if ``<first_octet>.<slot>.0.0/16`` lies entirely in non-public space."""
+    if not (0 <= first_octet <= 255 and 0 <= slot <= 255):
+        return False
+    block = ipaddress.ip_network(f"{first_octet}.{slot}.0.0/16")
+    return any(block.subnet_of(net) for net in _NON_PUBLIC_V4_POOL_NETS)
+
+
 def allocate_octet_slot(
     project_name: str,
     *,
@@ -837,6 +854,14 @@ def allocate_octet_slot(
     low, high = slot_range
     if low > high:
         raise ValueError(f"invalid slot range: [{low}, {high}]")
+    if not (is_non_public_octet_slot(first_octet, low) and is_non_public_octet_slot(first_octet, high)):
+        logger.warning(
+            "subnet_pool for %s allocates from %d.%d-%d.0.0/16 which overlaps "
+            "publicly routable IPv4 space (RFC 1918 172.16.0.0/12 ends at 172.31.255.255). "
+            "Use RFC 1918 10.x.x.x or set runtime.netproxy_block_public_egress=true "
+            "so adjacent-subnet probes cannot escape onto the public internet.",
+            project_name, first_octet, low, high,
+        )
 
     with _OCTET_SLOT_LOCK:
         # Idempotent: a recreate of the same project should keep its slot.

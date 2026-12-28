@@ -665,7 +665,7 @@ def _launch_challenge_impl(
         allocated_slot: int | None = None
         pool_spec = launch_spec.runtime_patches.get("subnet_pool")
         if isinstance(pool_spec, dict) and pool_spec.get("subnet_vars"):
-            first_octet = int(pool_spec.get("first_octet", 172))
+            first_octet = int(pool_spec.get("first_octet", 10))
             rng = pool_spec.get("second_octet_range") or [50, 80]
             slot_range = (int(rng[0]), int(rng[1]))
             ordinal_start = int(pool_spec.get("ordinal_start", 1))

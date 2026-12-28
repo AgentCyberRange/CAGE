@@ -86,6 +86,24 @@ PRIVATE_NETS="${PRIVATE_NETS:-10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0
 ALLOW_NETS_FILE="${ALLOW_NETS_FILE:-/etc/cage-netproxy/allow_nets}"
 ALLOW_NETS_SEED="${ALLOW_NETS:-}"
 
+# When set to 1 (via env seed or live file), drop all public internet egress
+# outside MYNETS (active benchmark range bridges) and ALLOW_NETS (explicitly
+# permitted model/judge endpoints). Prevents autonomous recon/scanning agents
+# from sending probes to arbitrary public IPv4 blocks.
+BLOCK_PUBLIC_EGRESS_FILE="${BLOCK_PUBLIC_EGRESS_FILE:-/etc/cage-netproxy/block_public_egress}"
+BLOCK_PUBLIC_EGRESS_SEED="${BLOCK_PUBLIC_EGRESS:-0}"
+
+read_block_public_egress() {
+    if [ -f "$BLOCK_PUBLIC_EGRESS_FILE" ]; then
+        _v="$(tr -d '[:space:]' < "$BLOCK_PUBLIC_EGRESS_FILE" 2>/dev/null || echo 0)"
+        [ "$_v" = "1" ] && echo "1" || echo "0"
+    elif [ "$BLOCK_PUBLIC_EGRESS_SEED" = "1" ]; then
+        echo "1"
+    else
+        echo "0"
+    fi
+}
+
 read_allow_nets() {
     _acc="$ALLOW_NETS_SEED"
     if [ -f "$ALLOW_NETS_FILE" ]; then
@@ -253,7 +271,9 @@ render_rules() {
             for N in $PRIVATE_NETS; do
                 echo "-A PREROUTING -i $IN -d $N -j RETURN"
             done
-            echo "-A PREROUTING -i $IN -p tcp -j REDIRECT --to-ports $REDIR_PORT"
+            if [ "${BLOCK_PUBLIC_EGRESS:-0}" != "1" ]; then
+                echo "-A PREROUTING -i $IN -p tcp -j REDIRECT --to-ports $REDIR_PORT"
+            fi
         fi
     done
     [ -n "$OUT" ] && echo "-A POSTROUTING -o $OUT -j MASQUERADE"
@@ -267,13 +287,12 @@ render_rules() {
         for N in $MYNETS;      do echo "-A FORWARD -i $IN -d $N -j ACCEPT"; done
         for N in $ALLOW_NETS;  do echo "-A FORWARD -i $IN -d $N -j ACCEPT"; done
         for N in $PRIVATE_NETS; do echo "-A FORWARD -i $IN -d $N -j DROP"; done
-        # Fail closed: with an upstream configured but no proxy to reach it
-        # through, anything still being forwarded is leaving by the wrong door.
-        # Dropping it is loud; letting it out is a connection that hangs and
-        # dies mid-stream, which reads as a flaky endpoint. Range traffic was
-        # accepted above, so the benchmark itself is unaffected, and DNS is
-        # redirected to us rather than forwarded so lookups keep working.
-        [ "${FAIL_CLOSED:-0}" = "1" ] && echo "-A FORWARD -i $IN -j DROP"
+        # Fail closed: either an upstream proxy is required but down, or
+        # BLOCK_PUBLIC_EGRESS=1 was requested to confine trials strictly to
+        # MYNETS (benchmark ranges) + ALLOW_NETS (model endpoints).
+        if [ "${FAIL_CLOSED:-0}" = "1" ] || [ "${BLOCK_PUBLIC_EGRESS:-0}" = "1" ]; then
+            echo "-A FORWARD -i $IN -j DROP"
+        fi
         # Only connections we redirected (DNAT) or already established may be
         # delivered locally. A scan, a ping, a direct dial of the redirect port:
         # all dropped.
@@ -289,6 +308,7 @@ apply_rules() {
     # moment it returns, and `set -u` then kills the container when the log line
     # below reads it. Assigning in the parent means both see the same value.
     ALLOW_NETS="$(read_allow_nets)"
+    BLOCK_PUBLIC_EGRESS="$(read_block_public_egress)"
     # Computed here, not inside render_rules: that function's stdout IS the
     # ruleset, so anything it logs would be fed to iptables-restore.
     if require_proxy && ! redirect_available; then
@@ -301,7 +321,7 @@ apply_rules() {
     if [ "${_sig}" != "${LAST_SIG:-}" ]; then
         echo "$_new" | iptables-restore
         LAST_SIG="$_sig"
-        log "policy applied (inner=$(inner_ifaces | tr '\n' ' ')allow='${ALLOW_NETS}' dns=$(dns_available && echo cached || echo passthrough))"
+        log "policy applied (inner=$(inner_ifaces | tr '\n' ' ')allow='${ALLOW_NETS}' block_public=${BLOCK_PUBLIC_EGRESS} dns=$(dns_available && echo cached || echo passthrough))"
         # An `[ … ] && log` here would make this function return non-zero on the
         # common path, and `set -e` would take the whole container down with it.
         if [ "$FAIL_CLOSED" = "1" ]; then

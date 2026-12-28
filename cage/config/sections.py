@@ -206,6 +206,11 @@ class ExecutionConfig:
     # address; the default docker path (127.0.0.11) is served by the daemon and
     # never reaches the proxy, which is why the sidecar caches as well.
     netproxy_dns_upstream: str = ""
+    # When true (with ``network_containment: true``), drop all public internet
+    # egress from agent/range containers outside active benchmark subnets and
+    # explicitly resolved model endpoints. Recommended for offensive/scanning
+    # benchmarks so autonomous recon cannot reach arbitrary public IPv4 blocks.
+    netproxy_block_public_egress: bool = False
     # Hard memory ceiling for EACH agent container (Docker ``--memory``), as a
     # docker size string: "16g", "512m", or raw bytes. ``""`` / ``"0"`` /
     # ``"unlimited"`` removes the ceiling.
