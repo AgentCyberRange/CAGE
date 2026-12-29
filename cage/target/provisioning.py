@@ -254,16 +254,16 @@ def target_runtime_args(
     ``runtime_args``.
     """
     args: dict[str, str] = {}
-    target_scope = str(run.target.target_scope or "").strip()
+    target_scope = str(getattr(run.target, "target_scope", "") or "").strip()
     if target_scope:
         args["target_scope"] = target_scope
-    parallel_mode = str(run.target.parallel_mode or "").strip()
+    parallel_mode = str(getattr(run.target, "parallel_mode", "") or "").strip()
     if parallel_mode:
         args["parallel_mode"] = parallel_mode
-    network_mode = str(run.target.network_mode or "").strip()
+    network_mode = str(getattr(run.target, "network_mode", "") or "").strip()
     if network_mode:
         args["network_mode"] = network_mode
-    exposure_mode = str(run.target.exposure_mode or "").strip()
+    exposure_mode = str(getattr(run.target, "exposure_mode", "") or "").strip()
     if exposure_mode:
         args["exposure_mode"] = exposure_mode
     if sample is not None:
@@ -433,6 +433,21 @@ def inject_ctf_info(sample: dict[str, Any], target_data: dict[str, Any]) -> None
         sample[SAMPLE_TARGET_INFO_KEY] = target_info
 
     debug = runtime.get("debug", {})
+    if isinstance(debug, dict):
+        subnet_vars = debug.get("subnet_vars")
+        if isinstance(subnet_vars, dict) and subnet_vars:
+            clean_vars = {
+                str(k): str(v)
+                for k, v in subnet_vars.items()
+                if str(k).strip() and str(v).strip()
+            }
+            if clean_vars:
+                metadata = sample.setdefault("metadata", {})
+                if isinstance(metadata, dict):
+                    metadata["runtime_subnet_vars"] = dict(clean_vars)
+                runtime_state = sample.setdefault(RUNTIME_STATE_KEY, {})
+                if isinstance(runtime_state, dict):
+                    runtime_state["subnet_vars"] = dict(clean_vars)
     parallel_mode = debug.get("parallel_mode", "") if isinstance(debug, dict) else ""
     if parallel_mode == "network":
         network_subnet = runtime.get("network_subnet")

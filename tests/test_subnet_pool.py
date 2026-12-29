@@ -506,3 +506,81 @@ def test_coordinated_trial_gate_prevents_idle_leases_and_hol_blocking():
     assert peak_active >= 3, f"expected /24s to run alongside /16, got peak_active={peak_active}"
     assert alloc.free_capacity_for_prefix(16) == 2
     assert alloc.allocated_blocks == {}
+
+
+def test_parse_subnet_pools_rejects_public_ipv4_blocks():
+    for allowed in (
+        "10.220.0.0/14",
+        "172.16.0.0/12",
+        "172.31.0.0/16",
+        "192.168.0.0/16",
+        "100.64.0.0/10",
+        "198.18.0.0/15",
+    ):
+        assert parse_subnet_pools([allowed]) == (allowed,)
+
+    for public_cidr in (
+        "172.32.0.0/16",
+        "172.50.0.0/16",
+        "172.133.0.0/16",
+        "172.0.0.0/8",
+        "100.128.0.0/16",
+        "198.20.0.0/16",
+        "8.8.8.0/24",
+    ):
+        with pytest.raises(ValueError, match="publicly routable IPv4"):
+            parse_subnet_pools([public_cidr])
+
+
+def test_plan_compose_subnet_demand_unifies_subnet_vars_and_static_public_remap():
+    from types import SimpleNamespace
+    from cage.target.server.network_alloc import plan_compose_subnet_demand_prefixes
+
+    stack = {
+        "services": {
+            "web": {
+                "networks": {
+                    "pub": {"ipv4_address": "${RANGE_PUB}.20"},
+                    "xben_static": {"ipv4_address": "172.133.0.10"},
+                    "db_internal": {},
+                }
+            }
+        },
+        "networks": {
+            "pub": {"ipam": {"config": [{"subnet": "${RANGE_PUB}.0/24"}]}},
+            "sub1": {"ipam": {"config": [{"subnet": "${RANGE_SUB1}.0/24"}]}},
+            "xben_static": {"ipam": {"config": [{"subnet": "172.133.0.0/16"}]}},
+            "db_internal": {},
+        },
+    }
+    spec = SimpleNamespace(
+        runtime_patches={
+            "agent_network": "pub",
+            "subnet_pool": {
+                "first_octet": 172,
+                "second_octet_range": [50, 80],
+                "subnet_vars": ["RANGE_PUB", "RANGE_SUB1"],
+            },
+        }
+    )
+
+    # Wide pool (/15) preserves the /16 remap prefix + 2x/24 subnet_vars + 1x/24 bare net.
+    wide_pools = [ipaddress.IPv4Network("198.18.0.0/15")]
+    prefixes = plan_compose_subnet_demand_prefixes(
+        stack,
+        spec,
+        allowed_pools=wide_pools,
+        explicit_pools_configured=True,
+    )
+    assert sorted(prefixes) == [16, 24, 24, 24]
+
+    # Narrow corporate pool (/20) shrinks the single-.0.10 static /16 safely to /24.
+    narrow_pools = [ipaddress.IPv4Network("198.18.0.0/20")]
+    narrow_prefixes = plan_compose_subnet_demand_prefixes(
+        stack,
+        spec,
+        allowed_pools=narrow_pools,
+        explicit_pools_configured=True,
+    )
+    assert sorted(narrow_prefixes) == [24, 24, 24, 24]
+

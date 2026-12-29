@@ -1025,6 +1025,9 @@ def debug_target(
         extra_env["TARGET_SERVER_COMPOSE_UP_TIMEOUT_S"] = str(compose_up_timeout)
     if startup_timeout is not None:
         extra_env["TARGET_SERVER_STARTUP_TIMEOUT_S"] = str(startup_timeout)
+    from cage.target.provisioning import target_server_subnet_pool_env
+
+    extra_env.update(target_server_subnet_pool_env(run))
 
     embedded = None
     target_data: dict[str, Any] = {}

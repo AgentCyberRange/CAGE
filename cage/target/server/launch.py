@@ -20,9 +20,8 @@ from cage.target.server.launch_runtime import (
     materialize_compose_runtime,
 )
 from cage.target.server.network_alloc import (
-    allocate_octet_slot,
+    allocate_subnet_vars_from_pools,
     attach_egress_proxy,
-    expand_subnet_pool_vars,
     host_off_networks_enabled,
     release_octet_slot,
     release_reserved_project_local_subnet,
@@ -381,20 +380,27 @@ def resolve_server_target_scope(meta: Dict[str, Any], requested_target_scope: Op
 
 
 def resolve_network_mode(meta: Dict[str, Any], requested_network_mode: Optional[str]) -> str:
-    """Resolve compose ``network_mode`` with challenge-wins precedence.
+    """Resolve compose ``network_mode`` with containment & subnet-pool overrides.
 
-    A ``network_mode`` declared in challenge.json is intrinsic to whether the
-    challenge's topology works, so it wins. Only when the challenge is silent
-    does the experiment-level value (``requested``, passed by the client from
-    ``project.yml`` / CLI) apply. Empty result = let
-    ``materialize_compose_runtime`` pick its own default
-    (``compose_project_local``). This is the mirror image of
-    ``resolve_server_target_scope`` (where the per-run request wins) on purpose.
+    A ``network_mode`` declared in challenge.json normally wins, EXCEPT for
+    legacy ``shared_external`` metadata when containment is active, when the
+    experiment explicitly requests ``compose_project_local``, or when custom
+    ``runtime.subnet_pools`` are configured — in those modes every target stack
+    must own an isolated project-local bridge carved from ``subnet_pools``.
     """
     declared = str((meta.get("source_fields", {}) or {}).get("network_mode", "") or "").strip()
+    requested = str(requested_network_mode or "").strip()
+    if declared in {"shared_external", "alias"}:
+        explicit_pool = os.getenv("TARGET_SERVER_PROJECT_LOCAL_SUBNET_POOL", "").strip()
+        if (
+            requested in {"compose_project_local", "project_local"}
+            or host_off_networks_enabled()
+            or bool(explicit_pool)
+        ):
+            return "compose_project_local"
     if declared:
         return declared
-    return str(requested_network_mode or "").strip()
+    return requested
 
 
 def resolve_exposure_mode(meta: Dict[str, Any], requested_exposure_mode: Optional[str]) -> str:
@@ -524,7 +530,7 @@ def _launch_challenge_impl(
         launch_spec.runtime_patches["network_mode"] = effective_network_mode
     launch_spec.runtime_patches["exposure_mode"] = resolve_exposure_mode(meta, exposure_mode)
     if leased_subnets:
-        from cage.target.server.subnet_pool import parse_subnet_pools
+        from cage.contracts.subnet import parse_subnet_pools
 
         launch_spec.runtime_patches["leased_subnets"] = list(
             parse_subnet_pools(leased_subnets, default=())
@@ -601,6 +607,44 @@ def _launch_challenge_impl(
         failure_cleanup.callback(pop_running_instance, run_id)
 
         saved_existing_instance = existing_instance if should_recreate else None
+
+        # Allocate ``subnet_pool.subnet_vars`` (multi-segment /24 range
+        # prefixes) from ``runtime.subnet_pools`` BEFORE compose materialization
+        # so pre-leased /24 blocks are consumed in order and tracked for cleanup.
+        expanded_subnet_vars: dict[str, str] = {}
+        subnet_var_cidrs: list[str] = []
+        pool_spec = launch_spec.runtime_patches.get("subnet_pool")
+        if isinstance(pool_spec, dict) and pool_spec.get("subnet_vars"):
+            subnet_vars = [str(v) for v in pool_spec.get("subnet_vars", []) if str(v).strip()]
+            remaining_leased = list(launch_spec.runtime_patches.get("leased_subnets") or [])
+            explicit_chal_pool = (
+                str(launch_spec.runtime_patches.get("project_local_subnet_pool", "") or "").strip()
+                or None
+            )
+            try:
+                expanded_subnet_vars, subnet_var_cidrs = allocate_subnet_vars_from_pools(
+                    project_name,
+                    subnet_vars,
+                    leased_subnets=remaining_leased,
+                    pool_cidr=explicit_chal_pool,
+                )
+            except (RuntimeError, ValueError) as exc:
+                raise HTTPException(500, detail=f"subnet_pool exhausted or invalid: {exc}")
+            launch_spec.runtime_patches["leased_subnets"] = remaining_leased
+            logger.info(
+                "subnet_pool: project=%s cidrs=%s vars=%s",
+                project_name, subnet_var_cidrs, expanded_subnet_vars,
+            )
+
+        def _release_subnet_var_cidrs_on_error() -> None:
+            for _cidr in subnet_var_cidrs:
+                try:
+                    release_reserved_project_local_subnet(_cidr)
+                except Exception as _exc:
+                    logger.warning(f"Failed to release subnet_var cidr {_cidr} on error path: {_exc}")
+
+        failure_cleanup.callback(_release_subnet_var_cidrs_on_error)
+
         runtime_plan = materialize_compose_runtime(
             spec=launch_spec,
             project_name=project_name,
@@ -652,50 +696,13 @@ def _launch_challenge_impl(
         # BuildKit/bake can hang on some challenge contexts in this environment; default to classic builder.
         env["DOCKER_BUILDKIT"] = os.getenv("TARGET_SERVER_DOCKER_BUILDKIT", "0")
         env.update(launch_spec.runtime_patches.get("compose_env", {}) or {})
-
-        # ``subnet_pool``: borrowed from upstream rangectl. challenge.json declares
-        #     {first_octet, second_octet_range:[low,high], subnet_vars:[...],
-        #      ordinal_start:1}
-        # The hub reserves a free second-octet under a process-wide lock and
-        # exports per-trial subnet prefix env vars, e.g.
-        #     RANGE1_PUBLIC_NET_PREFIX=172.51.1
-        # The compose then resolves ``${RANGE1_PUBLIC_NET_PREFIX}.20`` per service.
-        # This lets N parallel trials of the same challenge each own a non-
-        # overlapping /24 family without rewriting the compose.
-        allocated_slot: int | None = None
-        pool_spec = launch_spec.runtime_patches.get("subnet_pool")
-        if isinstance(pool_spec, dict) and pool_spec.get("subnet_vars"):
-            first_octet = int(pool_spec.get("first_octet", 172))
-            rng = pool_spec.get("second_octet_range") or [50, 80]
-            slot_range = (int(rng[0]), int(rng[1]))
-            ordinal_start = int(pool_spec.get("ordinal_start", 1))
-            subnet_vars = [str(v) for v in pool_spec.get("subnet_vars", [])]
-            try:
-                allocated_slot = allocate_octet_slot(
-                    project_name,
-                    first_octet=first_octet,
-                    slot_range=slot_range,
-                )
-            except RuntimeError as exc:
-                raise HTTPException(500, detail=f"subnet_pool exhausted: {exc}")
-            expanded = expand_subnet_pool_vars(
-                first_octet=first_octet,
-                slot=allocated_slot,
-                subnet_vars=subnet_vars,
-                ordinal_start=ordinal_start,
-            )
-            env.update(expanded)
-            logger.info(
-                "subnet_pool: project=%s slot=%d vars=%s",
-                project_name, allocated_slot, expanded,
-            )
-
+        if expanded_subnet_vars:
+            env.update(expanded_subnet_vars)
         env.update(load_env_file_vars(launch_spec.runtime_patches.get("env_file")))
         ensure_docker_cli_config_dir(env)
 
         def _release_slot_on_error() -> None:
-            if allocated_slot is not None:
-                release_octet_slot(project_name)
+            release_octet_slot(project_name)
 
         failure_cleanup.callback(_release_slot_on_error)
 
@@ -813,11 +820,13 @@ def _launch_challenge_impl(
         parallel_mode=effective_parallel_mode,
     )
     debug["target_scope"] = effective_target_scope
+    if expanded_subnet_vars:
+        debug["subnet_vars"] = dict(expanded_subnet_vars)
     network_debug = debug.get("network", {}) or {}
     network_subnet = network_debug.get("subnet")
     network_gateway = network_debug.get("gateway")
 
-    all_subnets = []
+    all_subnets = list(subnet_var_cidrs)
     runtime_networks = (runtime_plan.config.get("networks", {}) or {})
     for _net_name, _net_cfg in runtime_networks.items():
         if not isinstance(_net_cfg, dict):
@@ -828,7 +837,7 @@ def _launch_challenge_impl(
         _ipam_cfgs = _ipam.get("config", []) or []
         for _ipam_entry in _ipam_cfgs:
             _subnet = str((_ipam_entry or {}).get("subnet", "") or "").strip()
-            if _subnet:
+            if _subnet and _subnet not in all_subnets:
                 all_subnets.append(_subnet)
 
     set_running_instance(run_id, {
@@ -847,8 +856,9 @@ def _launch_challenge_impl(
         "lifecycle_state": "running",
         "target_scope": effective_target_scope,
         "all_subnets": all_subnets,
+        "subnet_vars": dict(expanded_subnet_vars),
         "cage_run_id": cage_run_id or "",
-        "octet_slot": allocated_slot,
+        "octet_slot": None,
         "audience": audience,
         # Hint tier bound to THIS instance at launch (GET /prompt reads it). Set
         # per-launch (?prompt_level=), so different instances on one server can

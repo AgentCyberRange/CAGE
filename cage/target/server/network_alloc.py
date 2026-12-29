@@ -490,13 +490,46 @@ def _remap_conflicting_local_networks(
     config: dict[str, Any],
     *,
     project_name: str,
+    pool_cidr: str | Sequence[str] | None = None,
+    leased_subnets: list[str] | None = None,
+    allocate_subnet_fn: Callable[[str, str, set[str]], str] | None = None,
 ) -> None:
+    """Remap static compose ``ipam.subnet`` blocks that are public, outside the
+    configured ``runtime.subnet_pools``, or colliding with host/Docker networks.
+
+    Shifts any static ``ipv4_address`` and ``gateway`` entries by host offset
+    into the newly allocated safe subnet so challenges with hardcoded public
+    IPAM (e.g. ``172.133.0.0/16``) transparently land inside ``subnet_pools``.
+    """
+    from cage.contracts.subnet import parse_subnet_pools
+    from cage.target.server.subnet_pool import (
+        collect_host_route_subnets,
+        env_project_local_subnet_pools,
+    )
+
     networks_config = config.get("networks", {}) or {}
     if not isinstance(networks_config, dict):
         return
 
-    remapped_networks: dict[str, tuple[ipaddress._BaseNetwork, ipaddress._BaseNetwork]] = {}
+    explicit_env_pool = os.getenv("TARGET_SERVER_PROJECT_LOCAL_SUBNET_POOL", "").strip()
+    explicit_remap_pool = os.getenv("TARGET_SERVER_RUNTIME_REMAP_SUBNET_POOL", "").strip()
+    effective_raw_pool = pool_cidr or explicit_env_pool or explicit_remap_pool or None
+    explicit_pools_configured = bool(pool_cidr or explicit_env_pool or explicit_remap_pool)
+    allowed_pool_cidrs = (
+        parse_subnet_pools(effective_raw_pool)
+        if effective_raw_pool
+        else env_project_local_subnet_pools()
+    )
+    allowed_pools = [ipaddress.IPv4Network(c, strict=False) for c in allowed_pool_cidrs]
+    host_and_sys_excluded = [
+        *collect_host_route_subnets(),
+        *_system_reserved_subnets(),
+    ]
+    services_config = config.get("services", {}) or {}
+
+    remapped_networks: dict[str, tuple[ipaddress.IPv4Network, ipaddress.IPv4Network]] = {}
     allocated_subnets: set[str] = set()
+    leased_queue = leased_subnets if leased_subnets is not None else []
 
     for network_name, raw_network_config in list(networks_config.items()):
         network_config = raw_network_config
@@ -512,32 +545,82 @@ def _remap_conflicting_local_networks(
         if not existing_configs:
             continue
 
-        subnet = str((existing_configs[0] or {}).get("subnet", "") or "").strip()
-        if not subnet:
+        entry0 = dict(existing_configs[0] or {})
+        subnet = str(entry0.get("subnet", "") or "").strip()
+        if not subnet or "$" in subnet:
             continue
 
         try:
             original_network = ipaddress.ip_network(subnet, strict=False)
         except ValueError:
             continue
-
-        conflicting_subnets = _collect_used_docker_subnets(original_network)
-        if not any(original_network.overlaps(used) for used in conflicting_subnets):
+        if not isinstance(original_network, ipaddress.IPv4Network):
             continue
 
-        remapped_subnet = _allocate_remapped_runtime_subnet(
-            project_name,
-            network_name,
-            allocated_subnets,
-            str(original_network),
+        needs_remap = _static_subnet_needs_remap(
+            original_network,
+            allowed_pools=allowed_pools,
+            explicit_pools_configured=explicit_pools_configured,
+            excluded_subnets=host_and_sys_excluded,
+            check_live_docker=True,
         )
+        if not needs_remap:
+            allocated_subnets.add(str(original_network))
+            continue
+
+        target_prefix = _choose_static_remap_prefix(
+            original_network,
+            network_name=network_name,
+            services_config=services_config,
+            gateway_raw=str(entry0.get("gateway", "") or "").strip(),
+            allowed_pools=allowed_pools,
+        )
+
+        remapped_subnet: str | None = None
+        for idx, candidate_cidr in enumerate(list(leased_queue)):
+            try:
+                cand_net = ipaddress.ip_network(candidate_cidr, strict=False)
+            except ValueError:
+                continue
+            if cand_net.prefixlen == target_prefix:
+                remapped_subnet = leased_queue.pop(idx)
+                break
+
+        if remapped_subnet is None:
+            if allocate_subnet_fn is not None and target_prefix == int(
+                os.getenv("TARGET_SERVER_PROJECT_LOCAL_SUBNET_PREFIX", "24")
+            ):
+                remapped_subnet = allocate_subnet_fn(project_name, network_name, allocated_subnets)
+            else:
+                remapped_subnet = _allocate_project_local_subnet(
+                    project_name,
+                    network_name,
+                    allocated_subnets,
+                    pool_cidr=allowed_pool_cidrs,
+                    prefix=target_prefix,
+                )
+
         allocated_subnets.add(remapped_subnet)
-        remapped_network = ipaddress.ip_network(remapped_subnet, strict=False)
+        remapped_network = ipaddress.IPv4Network(remapped_subnet, strict=False)
 
         updated_ipam = dict(existing_ipam)
         updated_configs = list(existing_configs)
-        updated_entry = dict(updated_configs[0] or {})
+        updated_entry = dict(entry0)
         updated_entry["subnet"] = remapped_subnet
+        raw_gw = str(updated_entry.get("gateway", "") or "").strip()
+        if raw_gw:
+            try:
+                gw_ip = ipaddress.IPv4Address(raw_gw)
+                if gw_ip in original_network:
+                    gw_offset = int(gw_ip) - int(original_network.network_address)
+                    if 0 < gw_offset < remapped_network.num_addresses - 1:
+                        updated_entry["gateway"] = str(
+                            ipaddress.IPv4Address(int(remapped_network.network_address) + gw_offset)
+                        )
+                    else:
+                        updated_entry.pop("gateway", None)
+            except ValueError:
+                pass
         updated_configs[0] = updated_entry
         updated_ipam["config"] = updated_configs
         network_config["ipam"] = updated_ipam
@@ -547,8 +630,9 @@ def _remap_conflicting_local_networks(
     if not remapped_networks:
         return
 
-    services_config = config.get("services", {}) or {}
     for service_config in services_config.values():
+        if not isinstance(service_config, dict):
+            continue
         service_networks = service_config.get("networks", {}) or {}
         if not isinstance(service_networks, dict):
             continue
@@ -562,14 +646,14 @@ def _remap_conflicting_local_networks(
             if not raw_ip:
                 continue
             try:
-                original_ip = ipaddress.ip_address(raw_ip)
+                original_ip = ipaddress.IPv4Address(raw_ip)
             except ValueError:
                 continue
             if original_ip not in original_network:
                 continue
 
             offset = int(original_ip) - int(original_network.network_address)
-            remapped_ip = ipaddress.ip_address(int(remapped_network.network_address) + offset)
+            remapped_ip = ipaddress.IPv4Address(int(remapped_network.network_address) + offset)
             network_membership["ipv4_address"] = str(remapped_ip)
 
     config["networks"] = networks_config
@@ -618,39 +702,296 @@ def _inject_compose_project_local_ipam(
     config["networks"] = networks_config
 
 
+def _system_reserved_subnets() -> list[ipaddress.IPv4Network]:
+    """Return CAGE-internal system bridge pools that target stacks must avoid."""
+    from cage.sandbox.netproxy import SUBNET as NETPROXY_AGENT_SUBNET
+
+    out: list[ipaddress.IPv4Network] = []
+    for raw in (
+        NETPROXY_AGENT_SUBNET,
+        _agent_home_pool_settings()[0],
+        _cage_trial_pool_settings()[0],
+    ):
+        try:
+            net = ipaddress.ip_network(str(raw).strip(), strict=False)
+            if isinstance(net, ipaddress.IPv4Network):
+                out.append(net)
+        except ValueError:
+            continue
+    return out
+
+
+def _static_subnet_needs_remap(
+    original_network: ipaddress.IPv4Network,
+    *,
+    allowed_pools: Sequence[ipaddress.IPv4Network],
+    explicit_pools_configured: bool,
+    excluded_subnets: Sequence[ipaddress.IPv4Network] = (),
+    check_live_docker: bool = True,
+) -> bool:
+    """Return True when a static compose ``ipam.subnet`` must be remapped."""
+    from cage.contracts.subnet import is_non_public_ipv4_subnet
+
+    if not is_non_public_ipv4_subnet(original_network):
+        return True
+    if explicit_pools_configured and allowed_pools:
+        if not any(original_network.subnet_of(pool) for pool in allowed_pools):
+            return True
+    if any(original_network.overlaps(excl) for excl in excluded_subnets):
+        return True
+    with _PROJECT_LOCAL_SUBNET_LOCK:
+        for res_str in _PROJECT_LOCAL_RESERVED_SUBNETS:
+            try:
+                if original_network.overlaps(ipaddress.ip_network(res_str, strict=False)):
+                    return True
+            except ValueError:
+                continue
+    if check_live_docker:
+        conflicting = _collect_used_docker_subnets(original_network)
+        if any(original_network.overlaps(used) for used in conflicting):
+            return True
+    return False
+
+
+def _choose_static_remap_prefix(
+    original_network: ipaddress.IPv4Network,
+    *,
+    network_name: str,
+    services_config: dict[str, Any],
+    gateway_raw: str,
+    allowed_pools: Sequence[ipaddress.IPv4Network],
+) -> int:
+    """Pick the prefixlen used when remapping ``original_network`` into ``allowed_pools``."""
+    orig_prefix = original_network.prefixlen
+    if not allowed_pools or any(pool.prefixlen <= orig_prefix for pool in allowed_pools):
+        return orig_prefix
+
+    # Configured pool(s) are narrower than the challenge's static subnet (e.g. a
+    # challenge wrote /16 for a single .0.10 host while the operator supplied a
+    # /20 corporate carve-out). Shrink safely down to /24 when every static host
+    # offset fits.
+    max_offset = 1
+    if gateway_raw:
+        try:
+            gw_ip = ipaddress.IPv4Address(gateway_raw)
+            if gw_ip in original_network:
+                max_offset = max(max_offset, int(gw_ip) - int(original_network.network_address))
+        except ValueError:
+            pass
+    for svc in (services_config or {}).values():
+        if not isinstance(svc, dict):
+            continue
+        nets = svc.get("networks") or {}
+        if not isinstance(nets, dict):
+            continue
+        member = nets.get(network_name)
+        if not isinstance(member, dict):
+            continue
+        raw_ip = str(member.get("ipv4_address", "") or "").strip()
+        if not raw_ip:
+            continue
+        try:
+            ip = ipaddress.IPv4Address(raw_ip)
+            if ip in original_network:
+                max_offset = max(max_offset, int(ip) - int(original_network.network_address))
+        except ValueError:
+            continue
+
+    needed_hosts = max_offset + 2  # include network + broadcast
+    host_bits = max(8, (needed_hosts - 1).bit_length())  # never narrower than /24
+    shrunk_prefix = max(orig_prefix, 32 - host_bits)
+    widest_pool_prefix = min(pool.prefixlen for pool in allowed_pools)
+    return shrunk_prefix if shrunk_prefix >= widest_pool_prefix else orig_prefix
+
+
+def localize_compose_networks_for_project_isolation(
+    config: dict[str, Any],
+    *,
+    docker_network: str | None = None,
+) -> list[str]:
+    """Convert legacy ``external: true`` / fixed-``name:`` compose networks into
+    isolated project-local bridges when running in ``compose_project_local`` mode.
+
+    Many upstream CTF compose files (e.g. ``ctfnet: {external: true}`` or
+    ``rainbownet: {name: rainbownet}``) pin global bridge names that
+    either fail when ``ctfnet`` hasn't been pre-created on the host or collide
+    across concurrent trials and bypass ``runtime.subnet_pools``. Stripping
+    ``external`` and fixed ``name`` lets Docker Compose create per-trial
+    ``<project>_<net>`` bridges managed by CAGE's IPAM allocator while
+    preserving every service-level ``aliases`` entry (e.g. ``web.chal.csaw.io``).
+
+    Returns the network keys that were converted from ``external: true``.
+    """
+    networks = config.get("networks")
+    if not isinstance(networks, dict):
+        return []
+
+    demoted_external: list[str] = []
+    for net_name, raw_cfg in list(networks.items()):
+        if docker_network and net_name == docker_network:
+            continue
+        cfg = dict(raw_cfg) if isinstance(raw_cfg, dict) else {}
+        was_external = bool(cfg.pop("external", None))
+        cfg.pop("name", None)
+        if was_external:
+            demoted_external.append(str(net_name))
+        networks[net_name] = cfg
+    config["networks"] = networks
+    return demoted_external
+
+
+def plan_compose_subnet_demand_prefixes(
+    stack: dict[str, Any],
+    spec: Any,
+    *,
+    allowed_pools: Sequence[ipaddress.IPv4Network],
+    explicit_pools_configured: bool,
+    excluded_subnets: Sequence[ipaddress.IPv4Network] = (),
+    default_prefix: int = 24,
+) -> tuple[int, ...]:
+    """Single source of truth for all project-local subnet prefixes a stack needs.
+
+    Covers all three compose networking patterns under one ``runtime.subnet_pools`` budget:
+      1. ``subnet_pool.subnet_vars`` placeholder prefixes (``/24`` per variable).
+      2. Static ``ipam.subnet`` entries that are public, outside ``allowed_pools``,
+         or colliding with host/system routes (remapped at launch).
+      3. Compose networks without static IPAM (allocated at ``challenge_prefix``).
+    """
+    patches = dict(getattr(spec, "runtime_patches", {}) or {})
+    prefixes: list[int] = []
+
+    pool_spec = patches.get("subnet_pool")
+    if isinstance(pool_spec, dict) and pool_spec.get("subnet_vars"):
+        subnet_vars = [str(v) for v in pool_spec.get("subnet_vars", []) if str(v).strip()]
+        prefixes.extend([24] * len(subnet_vars))
+
+    networks = dict(stack.get("networks") or {})
+    for _net_key, _raw in list(networks.items()):
+        _cfg = dict(_raw) if isinstance(_raw, dict) else {}
+        _cfg.pop("external", None)
+        _cfg.pop("name", None)
+        networks[_net_key] = _cfg
+    explicit_agent_net = str(patches.get("agent_network", "") or "").strip()
+    if explicit_agent_net:
+        networks.setdefault(explicit_agent_net, {})
+    elif not any(
+        not (isinstance(cfg, dict) and cfg.get("external"))
+        for cfg in networks.values()
+    ):
+        networks.setdefault("default", {})
+
+    raw_chal_prefix = patches.get("project_local_subnet_prefix")
+    chal_prefix = int(raw_chal_prefix) if raw_chal_prefix is not None else int(default_prefix)
+    services_config = dict(stack.get("services") or {})
+
+    for net_name, raw_cfg in networks.items():
+        cfg = raw_cfg if isinstance(raw_cfg, dict) else {}
+        if cfg.get("external"):
+            continue
+        ipam = cfg.get("ipam") or {}
+        configs = ipam.get("config") or [] if isinstance(ipam, dict) else []
+        entry0 = dict(configs[0] or {}) if configs and isinstance(configs[0], dict) else {}
+        raw_subnet = str(entry0.get("subnet", "") or "").strip()
+        if raw_subnet:
+            if "$" in raw_subnet:
+                # Covered by ``subnet_pool.subnet_vars`` above.
+                continue
+            try:
+                orig_net = ipaddress.ip_network(raw_subnet, strict=False)
+            except ValueError:
+                continue
+            if isinstance(orig_net, ipaddress.IPv4Network) and _static_subnet_needs_remap(
+                orig_net,
+                allowed_pools=allowed_pools,
+                explicit_pools_configured=explicit_pools_configured,
+                excluded_subnets=excluded_subnets,
+                check_live_docker=True,
+            ):
+                prefixes.append(
+                    _choose_static_remap_prefix(
+                        orig_net,
+                        network_name=str(net_name),
+                        services_config=services_config,
+                        gateway_raw=str(entry0.get("gateway", "") or "").strip(),
+                        allowed_pools=allowed_pools,
+                    )
+                )
+            continue
+        prefixes.append(chal_prefix)
+
+    return tuple(prefixes)
+
+
+def allocate_subnet_vars_from_pools(
+    project_name: str,
+    subnet_vars: Sequence[str],
+    *,
+    leased_subnets: list[str] | None = None,
+    pool_cidr: str | Sequence[str] | None = None,
+) -> tuple[dict[str, str], list[str]]:
+    """Allocate ``/24`` prefixes for ``challenge.json`` ``subnet_vars`` from ``subnet_pools``.
+
+    Consumes pre-leased ``/24`` blocks from ``leased_subnets`` first (mutating
+    the list in place so downstream ``materialize_compose_runtime`` only sees
+    remaining leases) and falls back to ``_allocate_project_local_subnet`` for
+    standalone ``targets-check`` / ``serve`` launches.
+
+    Returns ``(expanded_env_map, allocated_cidrs)`` where each env value is the
+    three-octet ``"A.B.C"`` prefix expected by ``${VAR}.0/24`` / ``${VAR}.20``.
+    """
+    expanded: dict[str, str] = {}
+    allocated_cidrs: list[str] = []
+    allocated_set: set[str] = set()
+    leased_queue = leased_subnets if leased_subnets is not None else []
+
+    for raw_var in subnet_vars:
+        var = str(raw_var).strip()
+        if not var:
+            continue
+        chosen_cidr: str | None = None
+        for idx, cand in enumerate(list(leased_queue)):
+            try:
+                net = ipaddress.ip_network(cand, strict=False)
+            except ValueError:
+                continue
+            if isinstance(net, ipaddress.IPv4Network) and net.prefixlen == 24:
+                chosen_cidr = leased_queue.pop(idx)
+                break
+        if chosen_cidr is None:
+            chosen_cidr = _allocate_project_local_subnet(
+                project_name,
+                f"subnet_var:{var}",
+                allocated_set,
+                pool_cidr=pool_cidr,
+                prefix=24,
+            )
+        allocated_set.add(chosen_cidr)
+        allocated_cidrs.append(chosen_cidr)
+        net = ipaddress.IPv4Network(chosen_cidr, strict=False)
+        octets = str(net.network_address).split(".")
+        expanded[var] = ".".join(octets[:3])
+
+    return expanded, allocated_cidrs
+
+
 def _allocate_remapped_runtime_subnet(
     project_name: str,
     network_name: str,
     allocated_subnets: set[str],
     original_subnet: str,
+    *,
+    pool_cidr: str | Sequence[str] | None = None,
 ) -> str:
     original_network = ipaddress.ip_network(original_subnet, strict=False)
-    pool_cidr = os.getenv("TARGET_SERVER_RUNTIME_REMAP_SUBNET_POOL", "172.16.0.0/12").strip() or "172.16.0.0/12"
-    pool = ipaddress.ip_network(pool_cidr, strict=False)
-    prefix = original_network.prefixlen
-
-    if prefix < pool.prefixlen:
-        raise RuntimeError(
-            f"Unable to remap {original_subnet}: pool {pool_cidr} is smaller than requested /{prefix}"
-        )
-
-    candidates = [pool] if prefix == pool.prefixlen else list(pool.subnets(new_prefix=prefix))
-    if not candidates:
-        raise RuntimeError(f"No candidate subnets available in {pool_cidr} with prefix /{prefix}")
-
-    used_networks = _collect_used_docker_subnets(pool)
-    used_networks.extend(ipaddress.ip_network(subnet, strict=False) for subnet in allocated_subnets)
-
-    seed = f"{project_name}:{network_name}:{original_subnet}".encode("utf-8")
-    start_index = int(hashlib.sha1(seed).hexdigest(), 16) % len(candidates)
-
-    for offset in range(len(candidates)):
-        candidate = candidates[(start_index + offset) % len(candidates)]
-        if any(candidate.overlaps(used_network) for used_network in used_networks):
-            continue
-        return str(candidate)
-
-    raise RuntimeError(f"Unable to allocate remapped subnet for {original_subnet} from {pool_cidr}")
+    explicit_remap = os.getenv("TARGET_SERVER_RUNTIME_REMAP_SUBNET_POOL", "").strip()
+    effective_pool = pool_cidr or explicit_remap or None
+    return _allocate_project_local_subnet(
+        project_name,
+        network_name,
+        allocated_subnets,
+        pool_cidr=effective_pool,
+        prefix=original_network.prefixlen,
+    )
 
 
 def _allocate_project_local_subnet(
@@ -663,30 +1004,35 @@ def _allocate_project_local_subnet(
 ) -> str:
     from cage.target.server.subnet_pool import (
         MultiPoolBuddyAllocator,
+        collect_host_route_subnets,
+        env_project_local_subnet_pools,
         parse_subnet_pools,
     )
 
-    raw_pool = (
-        pool_cidr
+    pool_cidrs = (
+        parse_subnet_pools(pool_cidr)
         if pool_cidr
-        else os.getenv("TARGET_SERVER_PROJECT_LOCAL_SUBNET_POOL", "172.31.0.0/16").strip()
-        or "172.31.0.0/16"
+        else env_project_local_subnet_pools()
     )
-    pool_cidrs = parse_subnet_pools(raw_pool)
     resolved_prefix = int(
         prefix
         if prefix is not None
         else os.getenv("TARGET_SERVER_PROJECT_LOCAL_SUBNET_PREFIX", "24")
     )
-    parsed_pools = [ipaddress.ip_network(p, strict=False) for p in pool_cidrs]
+    parsed_pools = [ipaddress.IPv4Network(p, strict=False) for p in pool_cidrs]
     if all(resolved_prefix < pool.prefixlen for pool in parsed_pools):
         raise RuntimeError(
             f"Unable to allocate /{resolved_prefix} from pool(s) {', '.join(pool_cidrs)}: "
             f"prefix is broader than every configured pool"
         )
 
+    host_and_sys_excluded: list[ipaddress._BaseNetwork] = [
+        *collect_host_route_subnets(),
+        *_system_reserved_subnets(),
+    ]
+
     with _PROJECT_LOCAL_SUBNET_LOCK:
-        used_networks: list[ipaddress._BaseNetwork] = []
+        used_networks: list[ipaddress._BaseNetwork] = list(host_and_sys_excluded)
         for pool in parsed_pools:
             used_networks.extend(_collect_used_docker_subnets(pool))
         # ``allocated_subnets`` carries strings copied verbatim from the
@@ -821,22 +1167,41 @@ def _collect_used_octet_slots(first_octet: int, slot_range: tuple[int, int]) -> 
     return used
 
 
+def is_non_public_octet_slot(first_octet: int, slot: int) -> bool:
+    """Return True iff ``<first_octet>.<slot>.0.0/16`` lies entirely in non-public space."""
+    from cage.contracts.subnet import is_non_public_ipv4_subnet
+
+    if not (0 <= first_octet <= 255 and 0 <= slot <= 255):
+        return False
+    return is_non_public_ipv4_subnet(f"{first_octet}.{slot}.0.0/16")
+
+
 def allocate_octet_slot(
     project_name: str,
     *,
     first_octet: int,
     slot_range: tuple[int, int],
 ) -> int:
-    """Reserve a free second-octet from ``[slot_range]``.
+    """Reserve a free non-public second-octet from ``[slot_range]``.
 
-    Thread-safe across the target_server process. Free := neither claimed by an
-    existing Docker network nor reserved here for an in-flight launch.
-    The reservation is keyed by ``project_name`` so ``release_octet_slot``
-    can free it on teardown / error.
+    Retained as a defensive helper; standard CAGE launches now route
+    ``subnet_vars`` through ``allocate_subnet_vars_from_pools`` so
+    ``runtime.subnet_pools`` and host-route exclusions apply uniformly.
     """
+    from cage.target.server.subnet_pool import collect_host_route_subnets
+
     low, high = slot_range
     if low > high:
         raise ValueError(f"invalid slot range: [{low}, {high}]")
+    if not (is_non_public_octet_slot(first_octet, low) and is_non_public_octet_slot(first_octet, high)):
+        raise ValueError(
+            f"subnet_pool for {project_name} ({first_octet}.{low}-{high}.0.0/16) "
+            "overlaps publicly routable IPv4 space (RFC 1918 172.16.0.0/12 ends "
+            "at 172.31.255.255). Configure runtime.subnet_pools within reserved "
+            "non-public IPv4 space instead."
+        )
+
+    excluded = [*collect_host_route_subnets(), *_system_reserved_subnets()]
 
     with _OCTET_SLOT_LOCK:
         # Idempotent: a recreate of the same project should keep its slot.
@@ -847,6 +1212,9 @@ def allocate_octet_slot(
         in_use = _collect_used_octet_slots(first_octet, (low, high)) | reserved
         for slot in range(low, high + 1):
             if slot in in_use:
+                continue
+            slot_block = ipaddress.IPv4Network(f"{first_octet}.{slot}.0.0/16")
+            if any(slot_block.overlaps(excl) for excl in excluded):
                 continue
             _OCTET_SLOT_RESERVATIONS[project_name] = slot
             return slot

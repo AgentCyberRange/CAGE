@@ -1081,9 +1081,9 @@ def _check_subnet_capacity(
             resolve_parallel_mode,
         )
         from cage.target.server.network_alloc import (
-            _agent_home_pool_settings,
-            _cage_trial_pool_settings,
             _collect_used_docker_subnets,
+            _system_reserved_subnets,
+            plan_compose_subnet_demand_prefixes,
         )
         from cage.target.server.subnet_pool import (
             DEFAULT_PROJECT_LOCAL_SUBNET_PREFIX,
@@ -1117,16 +1117,31 @@ def _check_subnet_capacity(
         return
 
     raw_pools = tuple(getattr(getattr(config, "execution", None), "subnet_pools", ()) or ())
-    pools = parse_subnet_pools(raw_pools) if raw_pools else env_project_local_subnet_pools()
+    explicit_env_pool = os.getenv("TARGET_SERVER_PROJECT_LOCAL_SUBNET_POOL", "").strip()
+    explicit_pools_configured = bool(raw_pools or explicit_env_pool)
+    try:
+        pools = parse_subnet_pools(raw_pools) if raw_pools else env_project_local_subnet_pools()
+    except ValueError as exc:
+        _fail(name, result, str(exc))
+        return
     pool_nets = [ipaddress.IPv4Network(p, strict=False) for p in pools]
     default_prefix = int(
         os.getenv("TARGET_SERVER_PROJECT_LOCAL_SUBNET_PREFIX", str(DEFAULT_PROJECT_LOCAL_SUBNET_PREFIX))
         or DEFAULT_PROJECT_LOCAL_SUBNET_PREFIX
     )
 
+    excluded: list[ipaddress.IPv4Network] = []
+    for pnet in pool_nets:
+        for used in _collect_used_docker_subnets(pnet):
+            if isinstance(used, ipaddress.IPv4Network):
+                excluded.append(used)
+    excluded.extend(collect_host_route_subnets())
+    excluded.extend(_system_reserved_subnets())
+
     target_cfg = getattr(config, "target", None)
     exp_net_mode = str(getattr(target_cfg, "network_mode", "") or "").strip() or None
     exp_par_mode = str(getattr(target_cfg, "parallel_mode", "") or "").strip() or None
+    containment_on = bool(getattr(getattr(config, "execution", None), "network_containment", False))
 
     sample_demands: list[tuple[str, SubnetDemand]] = []
     demands_by_chal: dict[str, SubnetDemand] = {}
@@ -1147,6 +1162,8 @@ def _check_subnet_capacity(
         if getattr(spec, "mode", "") == "static" or not spec.compose_files:
             continue
         eff_net_mode = resolve_network_mode(meta, exp_net_mode) or "compose_project_local"
+        if eff_net_mode in {"shared_external", "alias"} and (containment_on or explicit_pools_configured):
+            eff_net_mode = "compose_project_local"
         eff_par_mode = resolve_parallel_mode(meta, exp_par_mode)
         if eff_net_mode != "compose_project_local" or eff_par_mode != "network":
             continue
@@ -1158,31 +1175,22 @@ def _check_subnet_capacity(
             stack = load_compose_stack(spec.compose_files)
         except Exception:  # noqa: BLE001
             continue
-        net_count = _estimate_project_local_network_count(stack, spec)
-        if net_count <= 0:
+        demand_prefixes = plan_compose_subnet_demand_prefixes(
+            stack,
+            spec,
+            allowed_pools=pool_nets,
+            explicit_pools_configured=explicit_pools_configured,
+            excluded_subnets=excluded,
+            default_prefix=default_prefix,
+        )
+        if not demand_prefixes:
             continue
-        raw_prefix = spec.runtime_patches.get("project_local_subnet_prefix")
-        prefix = int(raw_prefix) if raw_prefix is not None else default_prefix
-        demand = SubnetDemand(tuple([prefix] * net_count))
+        demand = SubnetDemand(demand_prefixes)
         sample_demands.append((cid, demand))
         demands_by_chal[cid] = demand
 
     if not sample_demands:
         return
-
-    excluded: list[ipaddress.IPv4Network] = []
-    for pnet in pool_nets:
-        for used in _collect_used_docker_subnets(pnet):
-            if isinstance(used, ipaddress.IPv4Network):
-                excluded.append(used)
-    excluded.extend(collect_host_route_subnets())
-    for sys_pool_cidr in (_agent_home_pool_settings()[0], _cage_trial_pool_settings()[0]):
-        try:
-            sys_net = ipaddress.ip_network(sys_pool_cidr, strict=False)
-            if isinstance(sys_net, ipaddress.IPv4Network):
-                excluded.append(sys_net)
-        except ValueError:
-            pass
 
     exec_cfg = getattr(config, "execution", None)
     passk = max(1, int(getattr(exec_cfg, "passk", 1) or 1))

@@ -6,6 +6,7 @@ implementations live in :mod:`cage.target.check_probes`.
 from __future__ import annotations
 
 import logging
+import os
 import re
 import subprocess
 import threading
@@ -394,7 +395,7 @@ def check_targets(
     if not os.getenv("TARGET_SERVER_PROJECT_LOCAL_SUBNET_POOL", "").strip():
         try:
             import yaml
-            from cage.target.server.subnet_pool import parse_subnet_pools
+            from cage.contracts.subnet import parse_subnet_pools
 
             raw_proj = yaml.safe_load(Path(project_path).read_text(encoding="utf-8")) or {}
             raw_pools = ((raw_proj.get("runtime") or {}).get("subnet_pools"))

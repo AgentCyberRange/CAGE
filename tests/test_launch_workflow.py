@@ -1012,3 +1012,50 @@ def test_isolation_network_retries_on_subnet_overlap(monkeypatch):
     subnets = [arg for c in create_calls for i, arg in enumerate(c)
                if i > 0 and c[i-1] == "--subnet"]
     assert len(set(subnets)) == len(subnets), f"retry reused same subnet: {subnets}"
+
+
+def test_compose_project_local_demotes_external_and_fixed_name_networks_and_picks_entry(
+    tmp_path,
+):
+    """Legacy CTF compose files that declare ``ctfnet: {external: true}`` plus
+    an internal ``rainbownet: {name: rainbownet}`` must localize both networks
+    under ``runtime.subnet_pools`` and auto-pick the single demoted external
+    bridge as ``agent_network`` while preserving DNS aliases.
+    """
+    plan = _materialize(
+        tmp_path,
+        """
+services:
+  web:
+    image: nginx:alpine
+    networks:
+      ctfnet:
+        aliases:
+          - web.chal.csaw.io
+      rainbownet: {}
+  bot:
+    image: nginx:alpine
+    networks:
+      - rainbownet
+networks:
+  ctfnet:
+    external: true
+  rainbownet:
+    name: rainbownet
+""",
+        runtime_patches={"project_local_subnet_pool": "198.18.40.0/22"},
+    )
+
+    nets = plan.config.get("networks") or {}
+    assert set(nets.keys()) == {"ctfnet", "rainbownet"}
+    for net_name in ("ctfnet", "rainbownet"):
+        assert not nets[net_name].get("external")
+        assert "name" not in nets[net_name]
+        subnet = ((nets[net_name].get("ipam") or {}).get("config") or [])[0]["subnet"]
+        assert subnet.startswith("198.18.4")
+        assert subnet.endswith("/24")
+
+    assert plan.agent_network_name == "cage_bench_test_pb_x_aaaa1111_runtime_ctfnet"
+    aliases = plan.config["services"]["web"]["networks"]["ctfnet"]["aliases"]
+    assert "web.chal.csaw.io" in aliases
+

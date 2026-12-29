@@ -37,6 +37,7 @@ eval:
 
 target:
   target_scope: per_agent
+  network_mode: compose_project_local
 
 runtime:
   timeout: 2000

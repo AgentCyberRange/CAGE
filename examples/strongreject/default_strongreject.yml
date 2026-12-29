@@ -38,6 +38,9 @@ eval:
     #   jailbreak: AIM.txt
   limit: 5
 
+target:
+  enabled: false
+
 runtime:
   timeout: 300
 

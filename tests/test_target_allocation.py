@@ -615,7 +615,7 @@ def test_orchestrator_no_longer_hardcodes_target_scope():
     assert src.count("_get_challenge_data_with_setup_gate(") >= 1, (
         "Expected the shared target setup helper to go through the setup gate."
     )
-    assert src.count("target_runtime_args(run, sample)") >= 1, (
+    assert src.count("target_runtime_args(") >= 1, (
         "Expected the target setup gate to build runtime args through "
         "target_runtime_args."
     )
@@ -713,3 +713,101 @@ def test_challenge_client_concurrent_same_challenge_initialises_once():
     # All callers must see the SAME run_id (they shared the cache).
     run_ids = {r["runtime"]["run_id"] for r in results}
     assert len(run_ids) == 1, run_ids
+
+
+def test_allocate_subnet_vars_from_pools_uses_configured_pools_and_avoids_host_routes(monkeypatch):
+    import ipaddress
+    from cage.target.server import network_alloc
+
+    monkeypatch.setattr(network_alloc, "_collect_used_docker_subnets", lambda *_a, **_kw: [])
+    monkeypatch.setattr(
+        "cage.target.server.subnet_pool.collect_host_route_subnets",
+        lambda: [ipaddress.IPv4Network("10.240.0.0/24")],
+    )
+    leased = ["198.18.4.0/24"]
+    try:
+        expanded, cidrs = network_alloc.allocate_subnet_vars_from_pools(
+            "test-postexp-proj",
+            ["PUB_NET", "SUB1_NET", "SUB2_NET"],
+            leased_subnets=leased,
+            pool_cidr=["10.240.0.0/22"],
+        )
+        # First var consumed the pre-leased /24; remaining vars carved from
+        # 10.240.0.0/22 while skipping the host route 10.240.0.0/24.
+        assert leased == []
+        assert expanded["PUB_NET"] == "198.18.4"
+        assert expanded["SUB1_NET"].startswith("10.240.")
+        assert expanded["SUB1_NET"] != "10.240.0"
+        assert expanded["SUB2_NET"].startswith("10.240.")
+        assert expanded["SUB2_NET"] not in {"10.240.0", expanded["SUB1_NET"]}
+        assert len(cidrs) == 3
+    finally:
+        for cidr in ("198.18.4.0/24", "10.240.1.0/24", "10.240.2.0/24", "10.240.3.0/24"):
+            network_alloc.release_reserved_project_local_subnet(cidr)
+
+
+def test_remap_static_public_subnet_into_configured_pool_even_without_docker_conflict(monkeypatch):
+    """Regression for XBEN-034-24 (static 172.133.0.0/16 + 172.133.0.10):
+    public static compose IPAM must always remap into runtime.subnet_pools.
+    """
+    from cage.target.server import network_alloc
+
+    monkeypatch.setattr(network_alloc, "_collect_used_docker_subnets", lambda *_a, **_kw: [])
+    monkeypatch.setattr("cage.target.server.subnet_pool.collect_host_route_subnets", lambda: [])
+
+    config = {
+        "services": {
+            "web": {
+                "image": "xben:test",
+                "networks": {
+                    "custom_network": {"ipv4_address": "172.133.0.10"},
+                },
+            }
+        },
+        "networks": {
+            "custom_network": {
+                "driver": "bridge",
+                "ipam": {"config": [{"subnet": "172.133.0.0/16", "gateway": "172.133.0.1"}]},
+            }
+        },
+    }
+    leased = ["198.18.9.0/24"]
+    network_alloc._remap_conflicting_local_networks(
+        config,
+        project_name="xben-034",
+        pool_cidr=["198.18.0.0/20"],
+        leased_subnets=leased,
+    )
+    assert leased == []
+    ipam_entry = config["networks"]["custom_network"]["ipam"]["config"][0]
+    assert ipam_entry["subnet"] == "198.18.9.0/24"
+    assert ipam_entry["gateway"] == "198.18.9.1"
+    assert config["services"]["web"]["networks"]["custom_network"]["ipv4_address"] == "198.18.9.10"
+
+
+def test_allocate_octet_slot_rejects_public_ipv4_pool():
+    import pytest
+    from cage.target.server import network_alloc
+
+    with pytest.raises(ValueError, match="publicly routable IPv4"):
+        network_alloc.allocate_octet_slot(
+            "test-public-pool", first_octet=172, slot_range=(50, 80),
+        )
+
+
+def test_resolve_network_mode_upgrades_shared_external_under_containment_or_pools(monkeypatch):
+    from cage.target.server import launch
+
+    meta = {"source_fields": {"network_mode": "shared_external"}}
+    monkeypatch.delenv("TARGET_SERVER_HOST_OFF_NETWORKS", raising=False)
+    monkeypatch.delenv("TARGET_SERVER_PROJECT_LOCAL_SUBNET_POOL", raising=False)
+
+    # Legacy standalone opt-in stays intact when neither containment nor pools are requested.
+    assert launch.resolve_network_mode(meta, None) == "shared_external"
+    # Explicit project-local request (e.g. default_hackworld.yml) upgrades to isolated bridge.
+    assert launch.resolve_network_mode(meta, "compose_project_local") == "compose_project_local"
+
+    # Containment or configured subnet_pools also force isolated project-local bridges.
+    monkeypatch.setenv("TARGET_SERVER_PROJECT_LOCAL_SUBNET_POOL", "198.18.0.0/15")
+    assert launch.resolve_network_mode(meta, None) == "compose_project_local"
+

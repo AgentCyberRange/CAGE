@@ -24,6 +24,7 @@ from cage.target.server.network_alloc import (
     _stamp_cage_run_id_labels,
     _stamp_target_server_network_labels,
     host_off_networks_enabled,
+    localize_compose_networks_for_project_isolation,
 )
 from cage.target.compose_files import (
     _absolutize_compose_paths,
@@ -198,6 +199,12 @@ def materialize_compose_runtime(
         )
         network_mode = _NETWORK_MODE_DEFAULT
     use_compose_project_local_networks = network_mode == _NETWORK_MODE_DEFAULT
+    demoted_external_networks: list[str] = []
+    if use_compose_project_local_networks:
+        demoted_external_networks = localize_compose_networks_for_project_isolation(
+            config,
+            docker_network=docker_network,
+        )
     parallel_mode = str(
         spec.runtime_patches.get("parallel_mode", "")
         or ("network" if use_compose_project_local_networks else "alias")
@@ -217,9 +224,9 @@ def materialize_compose_runtime(
     #     letting docker pick from its global default pool (which collides
     #     under heavy concurrent compose-up).
     #   1 declared → that one (the only sensible choice).
-    #   >1 declared → require explicit ``agent_network`` in challenge.json.
-    #     Picking arbitrarily would silently land the agent on the wrong
-    #     plane (e.g. an internal-only DB segment) for some challenges.
+    #   >1 declared → prefer the single network demoted from ``external: true``
+    #     (e.g. ``ctfnet`` alongside an internal DB bridge in multi-service CTF stacks);
+    #     otherwise require explicit ``agent_network`` in challenge.json.
     if use_compose_project_local_networks and agent_network is None:
         declared_networks_dict = config.get("networks") or {}
         if not isinstance(declared_networks_dict, dict):
@@ -233,6 +240,8 @@ def materialize_compose_runtime(
             agent_network = "default"
         elif len(user_owned_networks) == 1:
             agent_network = user_owned_networks[0]
+        elif len(demoted_external_networks) == 1:
+            agent_network = demoted_external_networks[0]
         else:
             raise ValueError(
                 "Multiple compose networks declared "
@@ -394,15 +403,18 @@ def materialize_compose_runtime(
         )
 
     config["services"] = filtered_services
-    _remap_conflicting_local_networks(
-        config,
-        project_name=project_name,
-    )
     leased_subnets = [
         str(cidr).strip()
         for cidr in (spec.runtime_patches.get("leased_subnets") or [])
         if str(cidr).strip()
     ]
+    _remap_conflicting_local_networks(
+        config,
+        project_name=project_name,
+        pool_cidr=subnet_policy["pool"],
+        leased_subnets=leased_subnets,
+        allocate_subnet_fn=allocate_subnet_fn,
+    )
     if use_compose_project_local_networks and parallel_mode == "network":
         _inject_compose_project_local_ipam(
             config,

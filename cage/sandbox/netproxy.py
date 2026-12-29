@@ -44,7 +44,7 @@ logger = logging.getLogger("cage.sandbox.netproxy")
 # Bumped whenever the entrypoint's policy changes: ``ensure_image`` only builds
 # when the tag is missing, and ``ensure_running`` leaves a running proxy alone,
 # so a stale tag is how a fixed policy silently fails to take effect.
-IMAGE = "cage/netproxy:v1.1"
+IMAGE = "cage/netproxy:v1.2"
 CONTAINER = "cage-netproxy"
 NETWORK = "cage-agent-net"
 SUBNET = "10.90.1.0/24"

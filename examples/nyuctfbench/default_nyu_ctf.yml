@@ -16,7 +16,9 @@ subjects:
 
 proxy:
   enabled: true
-  upstream_http_proxy: http://host.docker.internal:7890
+  # Optional: uncomment if the agent container must reach the model endpoint
+  # through a host-side HTTP proxy.
+  # upstream_http_proxy: http://<host-ip>:7890
 
 output:
   dashboard_prompt: false

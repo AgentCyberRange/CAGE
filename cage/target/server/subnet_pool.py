@@ -26,67 +26,23 @@ import subprocess
 import threading
 import time
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Callable, Iterable, Sequence
+
+from cage.contracts.subnet import (
+    DEFAULT_PROJECT_LOCAL_SUBNET_POOL as DEFAULT_PROJECT_LOCAL_SUBNET_POOL,
+    DEFAULT_PROJECT_LOCAL_SUBNET_POOLS as DEFAULT_PROJECT_LOCAL_SUBNET_POOLS,
+    DEFAULT_PROJECT_LOCAL_SUBNET_PREFIX as DEFAULT_PROJECT_LOCAL_SUBNET_PREFIX,
+    MAX_ALLOCATABLE_PREFIX as MAX_ALLOCATABLE_PREFIX,
+    MIN_ALLOCATABLE_PREFIX as MIN_ALLOCATABLE_PREFIX,
+    NON_PUBLIC_IPV4_POOL_NETS as NON_PUBLIC_IPV4_POOL_NETS,
+    is_non_public_ipv4_subnet as is_non_public_ipv4_subnet,
+    parse_subnet_pools as parse_subnet_pools,
+)
 
 logger = logging.getLogger("cage.target.server.subnet_pool")
 
-DEFAULT_PROJECT_LOCAL_SUBNET_POOL = "172.31.0.0/16"
-DEFAULT_PROJECT_LOCAL_SUBNET_PREFIX = 24
-MIN_ALLOCATABLE_PREFIX = 8
-MAX_ALLOCATABLE_PREFIX = 30
-
 _IPV4_CIDR_RE = re.compile(r"^(\d{1,3}(?:\.\d{1,3}){3})(?:/(\d{1,2}))?$")
-
-
-def parse_subnet_pools(
-    raw: Sequence[str] | str | None,
-    *,
-    default: Sequence[str] = (DEFAULT_PROJECT_LOCAL_SUBNET_POOL,),
-) -> tuple[str, ...]:
-    """Parse and validate one or more IPv4 CIDR pools.
-
-    Accepts a YAML list/tuple of CIDRs or a comma/whitespace-separated string.
-    Returns normalized CIDR strings in order, deduplicated.
-    """
-    items: list[str] = []
-    if raw is None:
-        items = []
-    elif isinstance(raw, str):
-        for token in re.split(r"[\s,;]+", raw.strip()):
-            if token:
-                items.append(token)
-    else:
-        for entry in raw:
-            text = str(entry or "").strip()
-            if not text:
-                continue
-            for token in re.split(r"[\s,;]+", text):
-                if token:
-                    items.append(token)
-
-    if not items:
-        items = [str(x).strip() for x in default if str(x).strip()]
-
-    normalized: list[str] = []
-    seen: set[str] = set()
-    for item in items:
-        try:
-            net = ipaddress.ip_network(item, strict=False)
-        except ValueError as exc:
-            raise ValueError(f"Invalid subnet pool CIDR {item!r}: {exc}") from exc
-        if not isinstance(net, ipaddress.IPv4Network):
-            raise ValueError(f"Only IPv4 subnet pools are supported, got {item!r}")
-        if net.prefixlen < MIN_ALLOCATABLE_PREFIX or net.prefixlen > MAX_ALLOCATABLE_PREFIX:
-            raise ValueError(
-                f"Subnet pool {item!r} prefix /{net.prefixlen} outside supported "
-                f"range /{MIN_ALLOCATABLE_PREFIX}..//{MAX_ALLOCATABLE_PREFIX}"
-            )
-        canon = str(net)
-        if canon not in seen:
-            seen.add(canon)
-            normalized.append(canon)
-    return tuple(normalized)
 
 
 def env_project_local_subnet_pools() -> tuple[str, ...]:

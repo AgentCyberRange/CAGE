@@ -121,6 +121,28 @@ def reconstruct_sample(
         "marker_user_path": str(source_fields.get("marker_user_path") or ""),
         "marker_root_path": str(source_fields.get("marker_root_path") or ""),
     }
+    raw_subnet_vars = instance.get("subnet_vars") or (
+        (instance.get("debug") or {}).get("subnet_vars")
+        if isinstance(instance.get("debug"), dict)
+        else None
+    )
+    clean_subnet_vars: dict[str, str] = {}
+    if isinstance(raw_subnet_vars, dict) and raw_subnet_vars:
+        clean_subnet_vars = {
+            str(k): str(v)
+            for k, v in raw_subnet_vars.items()
+            if str(k).strip() and str(v).strip()
+        }
+        if clean_subnet_vars:
+            metadata["runtime_subnet_vars"] = dict(clean_subnet_vars)
+
+    runtime_state_payload: dict[str, Any] = {
+        "project_name": str(instance.get("project_name") or ""),
+        "run_id": run_id,
+        "scoring": instance.get("scoring") or {},
+    }
+    if clean_subnet_vars:
+        runtime_state_payload["subnet_vars"] = dict(clean_subnet_vars)
 
     return {
         "id": challenge.get("id") or instance.get("chal_id") or run_id,
@@ -134,11 +156,7 @@ def reconstruct_sample(
         # carries it — scoring must too.)
         "challenge_dir": str(challenge.get("full_path") or ""),
         "target_info": target_info,
-        RUNTIME_STATE_KEY: {
-            "project_name": str(instance.get("project_name") or ""),
-            "run_id": run_id,
-            "scoring": instance.get("scoring") or {},
-        },
+        RUNTIME_STATE_KEY: runtime_state_payload,
         "network_name": str(instance.get("network_name") or ""),
         "metadata": metadata,
     }

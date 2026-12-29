@@ -71,9 +71,9 @@ MIHOMO_CONFIG="${MIHOMO_CONFIG:-/etc/mihomo/config.yaml}"
 # Destinations that must never be reachable from behind this proxy. The host
 # owns an address in several of these (bridge gateways, LAN, tailscale), and
 # enumerating the host's addresses would be a list to keep in sync — denying
-# private space wholesale is the version that cannot drift. 169.254/16 covers
-# cloud metadata services.
-PRIVATE_NETS="${PRIVATE_NETS:-10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16}"
+# private space wholesale is the version that cannot drift. 198.18/15 covers
+# RFC 2544 benchmark pools; 169.254/16 covers cloud metadata services.
+PRIVATE_NETS="${PRIVATE_NETS:-10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 198.18.0.0/15 169.254.0.0/16}"
 
 # Carve-outs from PRIVATE_NETS: model endpoints on the internal network, an
 # internal DNS resolver, anything else the trial legitimately needs.

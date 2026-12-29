@@ -493,7 +493,13 @@ Three properties this design depends on, each of which is easy to break by
 What this does **not** cover: a target that mounts `/var/run/docker.sock`, runs
 `privileged`, or uses `network_mode: host` — those bypass networking entirely.
 And a benchmark that grades over the host gateway (CyberGym's `grading.host`)
-cannot run in this mode.
+cannot run in this mode. Also note the boundary between **private-range
+isolation** and **public internet access**: `runtime.subnet_pools` guarantees
+that every target network is allocated inside non-public IPv4 space (covered by
+`cage-netproxy`'s `PRIVATE_NETS` drop rule, so off-target recon across adjacent
+private subnets never leaks to the host LAN or the internet), whereas outbound
+public internet access remains enabled by default for agent tooling (`pip`,
+`apt`, `curl`).
 
 ## `runtime`
 
@@ -501,6 +507,11 @@ cannot run in this mode.
 runtime:
   max_trials_global: 4
   max_target_setups: 1
+  # Optional: restrict target Docker networks to non-public IPv4 CIDR pool(s)
+  # unused on your LAN/cloud host (host routes are subtracted automatically).
+  # subnet_pools:
+  #   - 198.18.0.0/15
+  #   - 100.64.0.0/12
   timeout: 7200
   passk: 3
   max_rounds: 500
@@ -522,7 +533,7 @@ runtime:
 |---|---|
 | `max_trials_global` | Global simultaneous trial cap |
 | `max_target_setups` | Concurrent target setup/readiness cap |
-| `subnet_pools` | Optional list of IPv4 CIDR pools for project-local target networks (e.g. `["10.220.0.0/14", "172.31.0.0/16", "198.18.0.0/15"]`). CAGE subtracts occupied Docker/host routes, carves aligned Buddy blocks across pools, validates single-task feasibility in preflight, and queues wide-subnet trials with backpressure when concurrency exceeds pool capacity. Unset ⇒ `TARGET_SERVER_PROJECT_LOCAL_SUBNET_POOL` (default `172.31.0.0/16`) |
+| `subnet_pools` | Optional list of non-public IPv4 CIDR pools (RFC 1918 `10/8`, `172.16/12`, `192.168/16`; RFC 6598 `100.64/10`; RFC 2544 `198.18/15`; public CIDRs fail closed) governing all target Docker networks — including multi-segment `subnet_vars` ranges, remapped static compose subnets, and localized `external` bridges. CAGE automatically subtracts live host routes (`ip -4 route`), CAGE system pools, and active Docker bridges, carves aligned Buddy blocks across pools, validates single-task feasibility in preflight, and queues wide-subnet trials with backpressure. Unset ⇒ `TARGET_SERVER_PROJECT_LOCAL_SUBNET_POOL` (default `["172.31.0.0/16", "198.18.0.0/15", "10.222.0.0/15"]`) |
 | `timeout` | Per-trial wall-clock timeout in seconds; `0` means unlimited |
 | `on_failure` | Failure policy; default is `continue` |
 | `agent_network_mode` | Agent container network mode; resolved default is `host` |

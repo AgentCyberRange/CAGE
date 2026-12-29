@@ -630,6 +630,6 @@ def _subnet_pools_tuple(raw: Any) -> tuple[str, ...]:
     """Parse optional ``runtime.subnet_pools`` into validated IPv4 CIDR strings."""
     if raw is None or raw == "" or raw == []:
         return ()
-    from cage.target.server.subnet_pool import parse_subnet_pools
+    from cage.contracts.subnet import parse_subnet_pools
 
     return parse_subnet_pools(raw, default=())
